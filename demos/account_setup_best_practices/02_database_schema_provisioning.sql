@@ -12,8 +12,8 @@
 
   | Procedimiento | Qué hace |
   |---|---|
-  | `CREATE_DATABASE` | Crea la base de datos (dueño `SYSADMIN`), sus **database roles** `RL_<DB>_RO_AR` / `RL_<DB>_RW_AR` y la jerarquía |
-  | `CREATE_SCHEMA` | Crea un esquema **MANAGED ACCESS** (dueño `SYSADMIN`), sus database roles `RL_<DB>_<SCHEMA>_RO_AR` / `RL_<DB>_<SCHEMA>_RW_AR`, los privilegios (actuales y **futuros**) y los cuelga de los roles de la base de datos |
+  | `CREATE_DATABASE` | Crea la base de datos (dueño `SYSADMIN`), sus **database roles** `RL_DB_RO_AR` / `RL_DB_RW_AR` y la jerarquía |
+  | `CREATE_SCHEMA` | Crea un esquema **MANAGED ACCESS** (dueño `SYSADMIN`), sus database roles `RL_SC_<SCHEMA>_RO_AR` / `RL_SC_<SCHEMA>_RW_AR`, los privilegios (actuales y **futuros**) y los cuelga de los roles de la base de datos |
 
   > **Requisito:** haber ejecutado el notebook **01** (existe `GOVERNANCE.UTILS`).
 
@@ -21,18 +21,25 @@
 
   | Tipo | Nombre | Dónde vive | Para qué |
   |---|---|---|---|
-  | **Access role** (`_AR`) | `RL_<DB>_<SCHEMA>_RO_AR` | Database role dentro de la DB | Privilegios sobre los objetos de un esquema |
-  | **Access role** de DB | `RL_<DB>_RO_AR` | Database role dentro de la DB | Agrupa todos los access roles de esquema de la DB |
+  | **Access role** (`_AR`) | `RL_SC_<SCHEMA>_RO_AR` | Database role dentro de la DB | Privilegios sobre los objetos de un esquema |
+  | **Access role** de DB | `RL_DB_RO_AR` | Database role dentro de la DB | Agrupa todos los access roles de esquema de la DB |
   | **Functional role** | p. ej. `FR_ANALYST` | Rol de cuenta (de `USERADMIN`) | Lo que se asigna a usuarios; recibe access roles |
 
   ```
   SYSADMIN
-    └── RL_<DB>_RW_AR ──────────────┐ (database role)
-          ├── RL_<DB>_RO_AR         │
-          │     └── RL_<DB>_<SCH>_RO_AR
-          └── RL_<DB>_<SCH>_RW_AR ──┘
-                └── RL_<DB>_<SCH>_RO_AR
+    └── RL_DB_RW_AR ──────────────┐ (database role)
+          ├── RL_DB_RO_AR         │
+          │     └── RL_SC_<SCH>_RO_AR
+          └── RL_SC_<SCH>_RW_AR ──┘
+                └── RL_SC_<SCH>_RO_AR
   ```
+
+  **Convención de nombres:** los database roles viven *dentro* de una base de datos, así que el nombre solo tiene que ser único en esa base de datos. Por eso no se repite el nombre de la DB: siempre se referencian calificados, `<DB>.RL_DB_RO_AR` o `<DB>.RL_SC_<SCHEMA>_RW_AR`.
+
+  | Prefijo | Ámbito |
+  |---|---|
+  | `RL_DB_` | Toda la base de datos |
+  | `RL_SC_<SCHEMA>_` | Un esquema concreto |
 
   **Por qué database roles:**
   - Viajan con la base de datos (clonación, replicación, data sharing).
@@ -60,7 +67,7 @@ USE ROLE SYSADMIN;
   1. Valida el nombre y la retención.
   2. Comprueba que la base de datos no exista.
   3. Crea la base de datos (dueño `SYSADMIN`) y elimina el esquema `PUBLIC` (no es managed access).
-  4. Crea `RL_<DB>_RO_AR` y `RL_<DB>_RW_AR`, con `USAGE` sobre la DB.
+  4. Crea `RL_DB_RO_AR` y `RL_DB_RW_AR`, con `USAGE` sobre la DB.
   5. Jerarquía: `RO` → `RW` → `SYSADMIN`.
 
   Si algo falla después de crear la base de datos, el procedimiento hace un **rollback** (borra la base de datos) para no dejar objetos a medias.
@@ -97,8 +104,8 @@ BEGIN
         RETURN OBJECT_CONSTRUCT('status', 'ERROR', 'database', v_db, 'message', 'P_DATA_RETENTION_DAYS must be between 0 and 90');
     END IF;
 
-    v_ro := 'RL_' || v_db || '_RO_AR';
-    v_rw := 'RL_' || v_db || '_RW_AR';
+    v_ro := 'RL_DB_RO_AR';
+    v_rw := 'RL_DB_RW_AR';
 
     -- 2. Check the database does not exist ---------------------------------
     v_stmt := 'SHOW DATABASES LIKE ''' || REPLACE(v_db, '_', '\\_') || '''';
@@ -168,9 +175,9 @@ $$;
   | `P_DATABASE_NAME` | Sí | Base de datos creada con `CREATE_DATABASE` |
   | `P_SCHEMA_NAME` | Sí | Nombre del esquema |
 
-  **Validaciones previas:** la base de datos existe, tiene sus roles `RL_<DB>_RO_AR` / `RL_<DB>_RW_AR` (es decir, se creó con el estándar) y el esquema no existe.
+  **Validaciones previas:** la base de datos existe, tiene sus roles `RL_DB_RO_AR` / `RL_DB_RW_AR` (es decir, se creó con el estándar) y el esquema no existe.
 
-  **Privilegios del rol `RL_<DB>_<SCHEMA>_RO_AR` (lectura)**
+  **Privilegios del rol `RL_SC_<SCHEMA>_RO_AR` (lectura)**
 
   | Privilegio | Objetos | Actuales | Futuros |
   |---|---|---|---|
@@ -180,7 +187,7 @@ $$;
   | `SELECT` | Streams | - | Sí |
   | `USAGE` | Funciones (UDF) | - | Sí |
 
-  **Privilegios del rol `RL_<DB>_<SCHEMA>_RW_AR` (escritura)** - hereda todo lo de RO y además:
+  **Privilegios del rol `RL_SC_<SCHEMA>_RW_AR` (escritura)** - hereda todo lo de RO y además:
 
   | Privilegio | Objetos |
   |---|---|
@@ -197,9 +204,9 @@ $$;
   - `OWNERSHIP` nunca se da a los access roles.
 
   **Jerarquía creada**
-  - `RL_<DB>_<SCHEMA>_RO_AR` → `RL_<DB>_<SCHEMA>_RW_AR`
-  - `RL_<DB>_<SCHEMA>_RO_AR` → `RL_<DB>_RO_AR`
-  - `RL_<DB>_<SCHEMA>_RW_AR` → `RL_<DB>_RW_AR`
+  - `RL_SC_<SCHEMA>_RO_AR` → `RL_SC_<SCHEMA>_RW_AR`
+  - `RL_SC_<SCHEMA>_RO_AR` → `RL_DB_RO_AR`
+  - `RL_SC_<SCHEMA>_RW_AR` → `RL_DB_RW_AR`
 
   Si algo falla, el procedimiento borra el esquema y sus database roles para no dejarlos a medias.
 -----------------------------------------------------------------------------*/
@@ -244,10 +251,10 @@ BEGIN
     END IF;
 
     v_fq    := v_db || '.' || v_sch;
-    v_db_ro := v_db || '.RL_' || v_db || '_RO_AR';
-    v_db_rw := v_db || '.RL_' || v_db || '_RW_AR';
-    v_ro    := v_db || '.RL_' || v_db || '_' || v_sch || '_RO_AR';
-    v_rw    := v_db || '.RL_' || v_db || '_' || v_sch || '_RW_AR';
+    v_db_ro := v_db || '.RL_DB_RO_AR';
+    v_db_rw := v_db || '.RL_DB_RW_AR';
+    v_ro    := v_db || '.RL_SC_' || v_sch || '_RO_AR';
+    v_rw    := v_db || '.RL_SC_' || v_sch || '_RW_AR';
 
     -- 2. Pre-checks ---------------------------------------------------------
     v_stmt := 'SHOW DATABASES LIKE ''' || REPLACE(v_db, '_', '\\_') || '''';
@@ -261,10 +268,10 @@ BEGIN
     v_stmt := 'SHOW DATABASE ROLES IN DATABASE ' || v_db;
     EXECUTE IMMEDIATE :v_stmt;
     SELECT COUNT(*) INTO :v_count FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))
-        WHERE "name" IN ('RL_' || :v_db || '_RO_AR', 'RL_' || :v_db || '_RW_AR');
+        WHERE "name" IN ('RL_DB_RO_AR', 'RL_DB_RW_AR');
     IF (v_count < 2) THEN
         RETURN OBJECT_CONSTRUCT('status', 'ERROR', 'database', v_db,
-            'message', 'Database roles RL_' || v_db || '_RO_AR / RL_' || v_db || '_RW_AR not found. Was the database created with GOVERNANCE.UTILS.CREATE_DATABASE?');
+            'message', 'Database roles RL_DB_RO_AR / RL_DB_RW_AR not found in ' || v_db || '. Was the database created with GOVERNANCE.UTILS.CREATE_DATABASE?');
     END IF;
 
     v_stmt := 'SHOW SCHEMAS LIKE ''' || REPLACE(v_sch, '_', '\\_') || ''' IN DATABASE ' || v_db;
@@ -393,9 +400,9 @@ SHOW DATABASE ROLES IN DATABASE DEMO_DB;
 
 SHOW SCHEMAS IN DATABASE DEMO_DB;
 
-SHOW GRANTS TO DATABASE ROLE DEMO_DB.RL_DEMO_DB_ANALYTICS_RO_AR;
+SHOW GRANTS TO DATABASE ROLE DEMO_DB.RL_SC_ANALYTICS_RO_AR;
 
-SHOW GRANTS TO DATABASE ROLE DEMO_DB.RL_DEMO_DB_ANALYTICS_RW_AR;
+SHOW GRANTS TO DATABASE ROLE DEMO_DB.RL_SC_ANALYTICS_RW_AR;
 
 SHOW FUTURE GRANTS IN SCHEMA DEMO_DB.ANALYTICS;
 
@@ -410,8 +417,8 @@ SHOW FUTURE GRANTS IN SCHEMA DEMO_DB.ANALYTICS;
   GRANT ROLE FR_ANALYST TO ROLE SYSADMIN;
 
   USE ROLE SYSADMIN;
-  GRANT DATABASE ROLE DEMO_DB.RL_DEMO_DB_ANALYTICS_RO_AR TO ROLE FR_ANALYST;   -- un esquema
-  -- GRANT DATABASE ROLE DEMO_DB.RL_DEMO_DB_RO_AR TO ROLE FR_ANALYST;          -- toda la base de datos
+  GRANT DATABASE ROLE DEMO_DB.RL_SC_ANALYTICS_RO_AR TO ROLE FR_ANALYST;   -- un esquema
+  -- GRANT DATABASE ROLE DEMO_DB.RL_DB_RO_AR TO ROLE FR_ANALYST;          -- toda la base de datos
   GRANT USAGE ON WAREHOUSE WH_ANALYTICS TO ROLE FR_ANALYST;
   ```
 

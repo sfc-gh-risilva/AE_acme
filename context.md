@@ -14,3 +14,4 @@
 - 2026-11-23: Notebook 01 revised per Ricardo: no extra privileges for system roles (ACCOUNTADMIN creates/applies network and password policies), added NP_ACCOUNTADMIN_ANYWHERE (0.0.0.0/0) applied at user level to ACCOUNTADMIN users, added SSO best-practice section (Entra ID/Okta/SAML + SCIM) and per-parameter password policy explanation.
 - 2026-11-23: Added `00_github_integration.sql` (GOVERNANCE.INTEGRATIONS schema, read-only PAT secret, API integration limited to github.com/sfc-gh-risilva, git repo REPO_AE_ACME). All created by ACCOUNTADMIN, no grants to system roles. Not tested.
 - 2026-11-23: Added SQL script versions `01_account_foundation.sql` and `02_database_schema_provisioning.sql` (generated from the notebooks; markdown as comments). Not tested.
+- 2026-11-23: Renamed database roles: DB-level RL_DB_RO|RW_AR, schema-level RL_SC_<SCHEMA>_RO|RW_AR (database roles are scoped to the DB, so the DB name is not repeated). Notebook 02 and its .sql regenerated.
