@@ -59,7 +59,7 @@ CREATE SECRET IF NOT EXISTS GOVERNANCE.INTEGRATIONS.SEC_GITHUB_RO
 -----------------------------------------------------------------------------*/
 CREATE API INTEGRATION IF NOT EXISTS API_GITHUB_SFC_GH_RISILVA
     API_PROVIDER = GIT_HTTPS_API
-    API_ALLOWED_PREFIXES = ('https://github.com/sfc-gh-risilva')
+    API_ALLOWED_PREFIXES = ('https://github.com/sfc-...')
     ALLOWED_AUTHENTICATION_SECRETS = (GOVERNANCE.INTEGRATIONS.SEC_GITHUB_RO)
     ENABLED = TRUE
     COMMENT = 'Git HTTPS integration restricted to github.com/sfc-gh-risilva';
@@ -70,7 +70,7 @@ CREATE API INTEGRATION IF NOT EXISTS API_GITHUB_SFC_GH_RISILVA
 CREATE GIT REPOSITORY IF NOT EXISTS GOVERNANCE.INTEGRATIONS.REPO_AE_ACME
     API_INTEGRATION = API_GITHUB_SFC_GH_RISILVA
     GIT_CREDENTIALS = GOVERNANCE.INTEGRATIONS.SEC_GITHUB_RO
-    ORIGIN = 'https://github.com/sfc-gh-risilva/AE_acme.git'
+    ORIGIN = 'https://github.com/sfc-.../AE_acme.git'
     COMMENT = 'ACME demo repository (read-only clone)';
 
 /*-----------------------------------------------------------------------------
