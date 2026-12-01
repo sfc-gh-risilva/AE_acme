@@ -12,7 +12,7 @@
 
   | Procedimiento | Qué hace |
   |---|---|
-  | `CREATE_DATABASE` | Crea la base de datos (dueño `SYSADMIN`), sus **database roles** `RL_DB_RO_AR` / `RL_DB_RW_AR` y la jerarquía |
+  | `CREATE_DATABASE` | Crea la base de datos (dueño `SYSADMIN`), sus **database roles** `RL_DB_RO_AR` / `RL_DB_RW_AR` y la jerarquía, más los roles DDM `RL_DB_DDM_FULL_AR` / `RL_DB_PART_AR` |
   | `CREATE_SCHEMA` | Crea un esquema **MANAGED ACCESS** (dueño `SYSADMIN`), sus database roles `RL_SC_<SCHEMA>_RO_AR` / `RL_SC_<SCHEMA>_RW_AR`, los privilegios (actuales y **futuros**) y los cuelga de los roles de la base de datos |
 
   > **Requisito:** haber ejecutado el notebook **01** (existe `GOVERNANCE.UTILS`).
@@ -69,6 +69,7 @@ USE ROLE SYSADMIN;
   3. Crea la base de datos (dueño `SYSADMIN`) y elimina el esquema `PUBLIC` (no es managed access).
   4. Crea `RL_DB_RO_AR` y `RL_DB_RW_AR`, con `USAGE` sobre la DB.
   5. Jerarquía: `RO` → `RW` → `SYSADMIN`.
+  6. Crea `RL_DB_DDM_FULL_AR` y `RL_DB_PART_AR` (laboratorio DDM): roles "marcador" sin privilegios y fuera de la jerarquía. Las políticas de masking los evalúan con `IS_DATABASE_ROLE_IN_SESSION`: FULL ve el dato sin enmascarar, PART lo ve parcialmente enmascarado.
 
   Si algo falla después de crear la base de datos, el procedimiento hace un **rollback** (borra la base de datos) para no dejar objetos a medias.
 
@@ -81,7 +82,7 @@ CREATE OR REPLACE PROCEDURE GOVERNANCE.UTILS.CREATE_DATABASE(
 )
 RETURNS VARIANT
 LANGUAGE SQL
-COMMENT = 'Standard database creation with RO/RW database roles. Owner: SYSADMIN'
+COMMENT = 'Standard database creation with RO/RW and DDM (FULL/PART) database roles. Owner: SYSADMIN'
 EXECUTE AS OWNER
 AS
 $$
@@ -89,6 +90,8 @@ DECLARE
     v_db       VARCHAR;
     v_ro       VARCHAR;
     v_rw       VARCHAR;
+    v_ddm_full VARCHAR;
+    v_ddm_part VARCHAR;
     v_count    INTEGER DEFAULT 0;
     v_stmt     VARCHAR;
     v_created  BOOLEAN DEFAULT FALSE;
@@ -106,6 +109,8 @@ BEGIN
 
     v_ro := 'RL_DB_RO_AR';
     v_rw := 'RL_DB_RW_AR';
+    v_ddm_full := 'RL_DB_DDM_FULL_AR';
+    v_ddm_part := 'RL_DB_PART_AR';
 
     -- 2. Check the database does not exist ---------------------------------
     v_stmt := 'SHOW DATABASES LIKE ''' || REPLACE(v_db, '_', '\\_') || '''';
@@ -142,6 +147,12 @@ BEGIN
         EXECUTE IMMEDIATE :v_stmt;
         v_stmt := 'GRANT DATABASE ROLE ' || v_db || '.' || v_rw || ' TO ROLE SYSADMIN';
         EXECUTE IMMEDIATE :v_stmt;
+
+        -- 6. DDM marker roles (standalone: no privileges, not in the RO/RW hierarchy)
+        v_stmt := 'CREATE DATABASE ROLE ' || v_db || '.' || v_ddm_full || ' COMMENT = ''DDM: full (unmasked) visibility of masked columns in ' || v_db || '''';
+        EXECUTE IMMEDIATE :v_stmt;
+        v_stmt := 'CREATE DATABASE ROLE ' || v_db || '.' || v_ddm_part || ' COMMENT = ''DDM: partial (partially masked) visibility of masked columns in ' || v_db || '''';
+        EXECUTE IMMEDIATE :v_stmt;
     EXCEPTION
         WHEN OTHER THEN
             v_err := SQLERRM;
@@ -159,7 +170,7 @@ BEGIN
         'database', v_db,
         'data_retention_days', COALESCE(P_DATA_RETENTION_DAYS::VARCHAR, 'account default'),
         'owner', 'SYSADMIN',
-        'database_roles', ARRAY_CONSTRUCT(v_ro, v_rw),
+        'database_roles', ARRAY_CONSTRUCT(v_ro, v_rw, v_ddm_full, v_ddm_part),
         'hierarchy', v_ro || ' -> ' || v_rw || ' -> SYSADMIN',
         'next_step', 'CALL GOVERNANCE.UTILS.CREATE_SCHEMA(''' || v_db || ''', ''<SCHEMA>'')');
 END;

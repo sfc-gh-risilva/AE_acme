@@ -1,0 +1,1229 @@
+/*=============================================================================
+  ACME Bank demo - 03 BRONZE tables, streams and tasks
+
+  Builds the BRONZE layer and the RAW -> BRONZE pipeline:
+    - 30 BRONZE tables: the RAW columns plus _LOADED_AT and _SOURCE_BATCH,
+      and an *_USD amount on the money tables
+    - 30 append-only streams on the RAW tables
+    - 1 root task every 30 minutes + 9 domain tasks (one per business area)
+
+  Prerequisites: 00_platform_setup.sql, 00_governance_setup.sql,
+  01_raw_ddl.sql and a completed 02_generate_data.sql run.
+
+  Roles: SYSADMIN owns the BRONZE tables and the streams (both schemas are
+  managed access, so their owner grants). FR_DATA_ENGINEER owns the tasks and
+  holds EXECUTE TASK from 00_platform_setup.sql section 9.
+
+  Notes
+  - RAW is append-only, so the streams use APPEND_ONLY = TRUE: they carry
+    inserts only, never a delete or update record.
+  - PII and projection tags propagate from RAW to BRONZE with the data
+    movement of INSERT ... SELECT (PROPAGATE on the tags in
+    00_governance_setup.sql), so no column is tagged again here.
+  - The USD columns look the rate up in RAW.REF_FX_RATES, not
+    BRONZE.REF_FX_RATES, so a domain task never depends on the REF task
+    having loaded its rates first. Balances carry no date of their own, so
+    they use the latest rate per currency.
+  - An amount in a currency with no rate for that date yields NULL in USD
+    rather than a wrong number. USD amounts convert at 1.
+  - Each domain task runs a Snowflake Scripting block: on failure it writes
+    GOVERNANCE.LOGS.ETL_ERRORS and re-raises, so the task is marked failed
+    and the next run retries from the same stream offset.
+  - Idempotent: CREATE TABLE / STREAM IF NOT EXISTS, CREATE OR REPLACE TASK.
+    Re-creating a stream would reset its offset, hence IF NOT EXISTS.
+=============================================================================*/
+
+
+/*-----------------------------------------------------------------------------
+  1. BRONZE tables
+-----------------------------------------------------------------------------*/
+
+USE ROLE SYSADMIN;
+USE WAREHOUSE WH_ACME_ETL;
+USE DATABASE PROD_ACME;
+USE SCHEMA BRONZE;
+
+-- Reference data
+CREATE TABLE IF NOT EXISTS REF_GEO_ZONES (
+    ZONE_ID       NUMBER,
+    COUNTRY_CODE  VARCHAR(2),
+    COUNTRY_NAME  VARCHAR,
+    REGION        VARCHAR,
+    CITY          VARCHAR,
+    CURRENCY      VARCHAR(3),
+    _LOADED_AT    TIMESTAMP_NTZ,
+    _SOURCE_BATCH VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.REF_GEO_ZONES';
+
+CREATE TABLE IF NOT EXISTS REF_BRANCHES (
+    BRANCH_ID     NUMBER,
+    BRANCH_NAME   VARCHAR,
+    ZONE_ID       NUMBER,
+    COUNTRY_CODE  VARCHAR(2),
+    OPENED_DATE   DATE,
+    STATUS        VARCHAR,
+    _LOADED_AT    TIMESTAMP_NTZ,
+    _SOURCE_BATCH VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.REF_BRANCHES';
+
+CREATE TABLE IF NOT EXISTS REF_EMPLOYEES (
+    EMPLOYEE_ID   NUMBER,
+    BRANCH_ID     NUMBER,
+    MANAGER_ID    NUMBER,
+    FIRST_NAME    VARCHAR(80),
+    LAST_NAME     VARCHAR(80),
+    EMAIL         VARCHAR(160),
+    ROLE_TITLE    VARCHAR,
+    DEPARTMENT    VARCHAR,
+    HIRE_DATE     DATE,
+    _LOADED_AT    TIMESTAMP_NTZ,
+    _SOURCE_BATCH VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.REF_EMPLOYEES';
+
+CREATE TABLE IF NOT EXISTS REF_PRODUCTS (
+    PRODUCT_ID      NUMBER,
+    FAMILY          VARCHAR,
+    CATEGORY        VARCHAR,
+    PRODUCT_NAME    VARCHAR,
+    TARGET_CURRENCY VARCHAR(3),
+    BASE_SPREAD_BPS NUMBER,
+    ACTIVE_FLAG     BOOLEAN,
+    LAUNCH_DATE     DATE,
+    _LOADED_AT      TIMESTAMP_NTZ,
+    _SOURCE_BATCH   VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.REF_PRODUCTS';
+
+CREATE TABLE IF NOT EXISTS REF_FX_RATES (
+    CURRENCY      VARCHAR(3),
+    RATE_DATE     DATE,
+    RATE_VS_USD   NUMBER(18,6),
+    _LOADED_AT    TIMESTAMP_NTZ,
+    _SOURCE_BATCH VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.REF_FX_RATES';
+
+-- Customers
+CREATE TABLE IF NOT EXISTS CUS_CUSTOMERS (
+    CUSTOMER_ID     NUMBER,
+    CUSTOMER_TYPE   VARCHAR,
+    SEGMENT         VARCHAR,
+    FIRST_NAME      VARCHAR(80),
+    LAST_NAME       VARCHAR(80),
+    COMPANY_NAME    VARCHAR(160),
+    NATIONAL_ID     VARCHAR(40),
+    PASSPORT_NUMBER VARCHAR(40),
+    EMAIL           VARCHAR(160),
+    PHONE           VARCHAR(40),
+    BIRTH_DATE      DATE,
+    ANNUAL_INCOME   NUMBER(38,0),
+    LANGUAGE        VARCHAR(2),
+    ONBOARDING_DATE DATE,
+    STATUS          VARCHAR,
+    BRANCH_ID       NUMBER,
+    ZONE_ID         NUMBER,
+    _LOADED_AT      TIMESTAMP_NTZ,
+    _SOURCE_BATCH   VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.CUS_CUSTOMERS';
+
+CREATE TABLE IF NOT EXISTS CUS_CUSTOMER_ADDRESSES (
+    ADDRESS_ID     NUMBER,
+    CUSTOMER_ID    NUMBER,
+    ADDRESS_TYPE   VARCHAR,
+    IS_PRIMARY     BOOLEAN,
+    STREET_ADDRESS VARCHAR(200),
+    POSTAL_CODE    VARCHAR(20),
+    CITY           VARCHAR(80),
+    COUNTRY_CODE   VARCHAR(2),
+    ZONE_ID        NUMBER,
+    VALID_FROM     DATE,
+    _LOADED_AT     TIMESTAMP_NTZ,
+    _SOURCE_BATCH  VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.CUS_CUSTOMER_ADDRESSES';
+
+CREATE TABLE IF NOT EXISTS CUS_CONSENT (
+    CONSENT_ID    NUMBER,
+    CUSTOMER_ID   NUMBER,
+    CHANNEL       VARCHAR,
+    STATUS        VARCHAR,
+    VALID_FROM    TIMESTAMP_NTZ,
+    VALID_TO      TIMESTAMP_NTZ,
+    LEGAL_REGIME  VARCHAR,
+    _LOADED_AT    TIMESTAMP_NTZ,
+    _SOURCE_BATCH VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.CUS_CONSENT';
+
+-- Finance
+CREATE TABLE IF NOT EXISTS FIN_ACCOUNTS (
+    ACCOUNT_ID          NUMBER,
+    CUSTOMER_ID         NUMBER,
+    PRODUCT_ID          NUMBER,
+    BRANCH_ID           NUMBER,
+    ACCOUNT_NUMBER      VARCHAR(40),
+    CURRENCY            VARCHAR(3),
+    OPENED_DATE         DATE,
+    STATUS              VARCHAR,
+    OPENING_BALANCE     NUMBER(18,2),
+    CURRENT_BALANCE     NUMBER(18,2),
+    OPENING_BALANCE_USD NUMBER(18,2),
+    CURRENT_BALANCE_USD NUMBER(18,2),
+    _LOADED_AT          TIMESTAMP_NTZ,
+    _SOURCE_BATCH       VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.FIN_ACCOUNTS';
+
+CREATE TABLE IF NOT EXISTS FIN_TRANSACTIONS (
+    TRANSACTION_ID   NUMBER,
+    ACCOUNT_ID       NUMBER,
+    TRANSACTION_TS   TIMESTAMP_NTZ,
+    AMOUNT           NUMBER(18,2),
+    CURRENCY         VARCHAR(3),
+    CHANNEL          VARCHAR,
+    CATEGORY         VARCHAR,
+    DESCRIPTION      VARCHAR,
+    FX_CONVERSION_ID NUMBER,
+    AMOUNT_USD       NUMBER(18,2),
+    _LOADED_AT       TIMESTAMP_NTZ,
+    _SOURCE_BATCH    VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.FIN_TRANSACTIONS';
+
+CREATE TABLE IF NOT EXISTS FIN_GL_ENTRIES (
+    GL_ENTRY_ID    NUMBER,
+    ENTRY_DATE     DATE,
+    ACCOUNT_CODE   VARCHAR,
+    COUNTRY_CODE   VARCHAR(2),
+    TRANSACTION_ID NUMBER,
+    AMOUNT         NUMBER(18,2),
+    CURRENCY       VARCHAR(3),
+    ENTRY_SIDE     VARCHAR,
+    AMOUNT_USD     NUMBER(18,2),
+    _LOADED_AT     TIMESTAMP_NTZ,
+    _SOURCE_BATCH  VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.FIN_GL_ENTRIES';
+
+CREATE TABLE IF NOT EXISTS FIN_FX_CONVERSIONS (
+    CONVERSION_ID   NUMBER,
+    CUSTOMER_ID     NUMBER,
+    FROM_ACCOUNT_ID NUMBER,
+    TO_ACCOUNT_ID   NUMBER,
+    PRODUCT_ID      NUMBER,
+    FROM_CURRENCY   VARCHAR(3),
+    TO_CURRENCY     VARCHAR(3),
+    FROM_AMOUNT     NUMBER(18,2),
+    TO_AMOUNT       NUMBER(18,2),
+    RATE_APPLIED    NUMBER(24,12),
+    SPREAD_BPS      NUMBER,
+    CONVERSION_TS   TIMESTAMP_NTZ,
+    CHANNEL         VARCHAR,
+    FROM_AMOUNT_USD NUMBER(18,2),
+    TO_AMOUNT_USD   NUMBER(18,2),
+    _LOADED_AT      TIMESTAMP_NTZ,
+    _SOURCE_BATCH   VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.FIN_FX_CONVERSIONS';
+
+CREATE TABLE IF NOT EXISTS FIN_BUDGETS (
+    BRANCH_ID          NUMBER,
+    PERIOD             DATE,
+    REVENUE_BUDGET_USD NUMBER(18,2),
+    OPEX_BUDGET_USD    NUMBER(18,2),
+    _LOADED_AT         TIMESTAMP_NTZ,
+    _SOURCE_BATCH      VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.FIN_BUDGETS';
+
+-- Lending
+CREATE TABLE IF NOT EXISTS LND_LOANS (
+    LOAN_ID          NUMBER,
+    CUSTOMER_ID      NUMBER,
+    ACCOUNT_ID       NUMBER,
+    PRODUCT_ID       NUMBER,
+    PRINCIPAL        NUMBER(18,2),
+    INTEREST_RATE    NUMBER(8,4),
+    TERM_MONTHS      NUMBER,
+    ORIGINATION_DATE DATE,
+    CURRENCY         VARCHAR(3),
+    STATUS           VARCHAR,
+    OUTSTANDING      NUMBER(18,2),
+    PRINCIPAL_USD    NUMBER(18,2),
+    OUTSTANDING_USD  NUMBER(18,2),
+    _LOADED_AT       TIMESTAMP_NTZ,
+    _SOURCE_BATCH    VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.LND_LOANS';
+
+CREATE TABLE IF NOT EXISTS LND_LOAN_SCHEDULE (
+    LOAN_ID        NUMBER,
+    INSTALLMENT_NO NUMBER,
+    DUE_DATE       DATE,
+    PRINCIPAL_DUE  NUMBER(18,2),
+    INTEREST_DUE   NUMBER(18,2),
+    _LOADED_AT     TIMESTAMP_NTZ,
+    _SOURCE_BATCH  VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.LND_LOAN_SCHEDULE';
+
+CREATE TABLE IF NOT EXISTS LND_LOAN_PAYMENTS (
+    PAYMENT_ID     NUMBER,
+    LOAN_ID        NUMBER,
+    INSTALLMENT_NO NUMBER,
+    PAYMENT_DATE   DATE,
+    PRINCIPAL_PAID NUMBER(18,2),
+    INTEREST_PAID  NUMBER(18,2),
+    STATUS         VARCHAR,
+    _LOADED_AT     TIMESTAMP_NTZ,
+    _SOURCE_BATCH  VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.LND_LOAN_PAYMENTS';
+
+CREATE TABLE IF NOT EXISTS LND_CREDIT_SCORES (
+    SCORE_ID      NUMBER,
+    CUSTOMER_ID   NUMBER,
+    SCORE         NUMBER,
+    BUREAU_DATE   DATE,
+    BAND          VARCHAR,
+    _LOADED_AT    TIMESTAMP_NTZ,
+    _SOURCE_BATCH VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.LND_CREDIT_SCORES';
+
+-- Cards
+CREATE TABLE IF NOT EXISTS CRD_CARDS (
+    CARD_ID       NUMBER,
+    CUSTOMER_ID   NUMBER,
+    ACCOUNT_ID    NUMBER,
+    PRODUCT_ID    NUMBER,
+    PAN           VARCHAR(20),
+    CARD_TYPE     VARCHAR,
+    NETWORK       VARCHAR,
+    ISSUE_DATE    DATE,
+    EXPIRY_DATE   DATE,
+    STATUS        VARCHAR,
+    CREDIT_LIMIT  NUMBER(18,2),
+    _LOADED_AT    TIMESTAMP_NTZ,
+    _SOURCE_BATCH VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.CRD_CARDS';
+
+CREATE TABLE IF NOT EXISTS CRD_CARD_TRANSACTIONS (
+    CARD_TXN_ID   NUMBER,
+    CARD_ID       NUMBER,
+    TXN_TS        TIMESTAMP_NTZ,
+    MERCHANT_NAME VARCHAR,
+    MCC           VARCHAR(4),
+    AMOUNT        NUMBER(18,2),
+    CURRENCY      VARCHAR(3),
+    STATUS        VARCHAR,
+    AMOUNT_USD    NUMBER(18,2),
+    _LOADED_AT    TIMESTAMP_NTZ,
+    _SOURCE_BATCH VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.CRD_CARD_TRANSACTIONS';
+
+CREATE TABLE IF NOT EXISTS CRD_DISPUTES (
+    DISPUTE_ID      NUMBER,
+    CARD_TXN_ID     NUMBER,
+    OPENED_DATE     DATE,
+    REASON          VARCHAR,
+    STATUS          VARCHAR,
+    RESOLUTION_DAYS NUMBER,
+    _LOADED_AT      TIMESTAMP_NTZ,
+    _SOURCE_BATCH   VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.CRD_DISPUTES';
+
+-- Sales
+CREATE TABLE IF NOT EXISTS SLS_LEADS (
+    LEAD_ID       NUMBER,
+    EMPLOYEE_ID   NUMBER,
+    CAMPAIGN_ID   NUMBER,
+    FIRST_NAME    VARCHAR(80),
+    LAST_NAME     VARCHAR(80),
+    EMAIL         VARCHAR(160),
+    PHONE         VARCHAR(40),
+    SOURCE        VARCHAR,
+    STATUS        VARCHAR,
+    CREATED_DATE  DATE,
+    _LOADED_AT    TIMESTAMP_NTZ,
+    _SOURCE_BATCH VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.SLS_LEADS';
+
+CREATE TABLE IF NOT EXISTS SLS_OPPORTUNITIES (
+    OPPORTUNITY_ID NUMBER,
+    LEAD_ID        NUMBER,
+    PRODUCT_ID     NUMBER,
+    STAGE          VARCHAR,
+    AMOUNT_USD     NUMBER(18,2),
+    PROBABILITY    NUMBER(5,2),
+    CREATED_DATE   DATE,
+    CLOSE_DATE     DATE,
+    _LOADED_AT     TIMESTAMP_NTZ,
+    _SOURCE_BATCH  VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.SLS_OPPORTUNITIES';
+
+CREATE TABLE IF NOT EXISTS SLS_PRODUCT_CONTRACTS (
+    CONTRACT_ID       NUMBER,
+    OPPORTUNITY_ID    NUMBER,
+    CUSTOMER_ID       NUMBER,
+    PRODUCT_ID        NUMBER,
+    SIGNED_AMOUNT_USD NUMBER(18,2),
+    SIGNED_DATE       DATE,
+    _LOADED_AT        TIMESTAMP_NTZ,
+    _SOURCE_BATCH     VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.SLS_PRODUCT_CONTRACTS';
+
+CREATE TABLE IF NOT EXISTS SLS_SALES_TARGETS (
+    EMPLOYEE_ID       NUMBER,
+    PERIOD            DATE,
+    TARGET_AMOUNT_USD NUMBER(18,2),
+    _LOADED_AT        TIMESTAMP_NTZ,
+    _SOURCE_BATCH     VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.SLS_SALES_TARGETS';
+
+-- Marketing
+CREATE TABLE IF NOT EXISTS MKT_CAMPAIGNS (
+    CAMPAIGN_ID   NUMBER,
+    NAME          VARCHAR,
+    CHANNEL       VARCHAR,
+    BUDGET_USD    NUMBER(18,2),
+    START_DATE    DATE,
+    END_DATE      DATE,
+    _LOADED_AT    TIMESTAMP_NTZ,
+    _SOURCE_BATCH VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.MKT_CAMPAIGNS';
+
+CREATE TABLE IF NOT EXISTS MKT_CAMPAIGN_EVENTS (
+    EVENT_ID      NUMBER,
+    CAMPAIGN_ID   NUMBER,
+    CUSTOMER_ID   NUMBER,
+    EVENT_TYPE    VARCHAR,
+    EVENT_TS      TIMESTAMP_NTZ,
+    CHANNEL       VARCHAR,
+    REVENUE_USD   NUMBER(18,2),
+    _LOADED_AT    TIMESTAMP_NTZ,
+    _SOURCE_BATCH VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.MKT_CAMPAIGN_EVENTS';
+
+-- Risk and compliance
+CREATE TABLE IF NOT EXISTS RSK_KYC_REVIEWS (
+    KYC_ID        NUMBER,
+    CUSTOMER_ID   NUMBER,
+    EMPLOYEE_ID   NUMBER,
+    REVIEW_DATE   DATE,
+    RISK_RATING   VARCHAR,
+    OUTCOME       VARCHAR,
+    _LOADED_AT    TIMESTAMP_NTZ,
+    _SOURCE_BATCH VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.RSK_KYC_REVIEWS';
+
+CREATE TABLE IF NOT EXISTS RSK_AML_ALERTS (
+    ALERT_ID       NUMBER,
+    CUSTOMER_ID    NUMBER,
+    TRANSACTION_ID NUMBER,
+    RULE_CODE      VARCHAR,
+    SCORE          NUMBER(5,2),
+    STATUS         VARCHAR,
+    CREATED_DATE   DATE,
+    _LOADED_AT     TIMESTAMP_NTZ,
+    _SOURCE_BATCH  VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.RSK_AML_ALERTS';
+
+CREATE TABLE IF NOT EXISTS RSK_COMPLAINTS (
+    COMPLAINT_ID    NUMBER,
+    CUSTOMER_ID     NUMBER,
+    BRANCH_ID       NUMBER,
+    CATEGORY        VARCHAR,
+    DESCRIPTION     VARCHAR,
+    OPENED_DATE     DATE,
+    STATUS          VARCHAR,
+    RESOLUTION_DAYS NUMBER,
+    _LOADED_AT      TIMESTAMP_NTZ,
+    _SOURCE_BATCH   VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.RSK_COMPLAINTS';
+
+-- Customer support
+CREATE TABLE IF NOT EXISTS SUP_SUPPORT_TICKETS (
+    TICKET_ID     NUMBER,
+    CUSTOMER_ID   NUMBER,
+    CHANNEL       VARCHAR,
+    PRIORITY      VARCHAR,
+    SUBJECT       VARCHAR,
+    OPENED_TS     TIMESTAMP_NTZ,
+    CLOSED_TS     TIMESTAMP_NTZ,
+    SLA_MET       BOOLEAN,
+    _LOADED_AT    TIMESTAMP_NTZ,
+    _SOURCE_BATCH VARCHAR
+) COMMENT = 'BRONZE: standardized copy of RAW.SUP_SUPPORT_TICKETS';
+
+
+/*-----------------------------------------------------------------------------
+  2. Append-only streams on the RAW tables
+-----------------------------------------------------------------------------*/
+
+USE SCHEMA RAW;
+
+-- Reference data
+CREATE STREAM IF NOT EXISTS ST_REF_GEO_ZONES ON TABLE REF_GEO_ZONES APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.REF_GEO_ZONES';
+CREATE STREAM IF NOT EXISTS ST_REF_BRANCHES ON TABLE REF_BRANCHES APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.REF_BRANCHES';
+CREATE STREAM IF NOT EXISTS ST_REF_EMPLOYEES ON TABLE REF_EMPLOYEES APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.REF_EMPLOYEES';
+CREATE STREAM IF NOT EXISTS ST_REF_PRODUCTS ON TABLE REF_PRODUCTS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.REF_PRODUCTS';
+CREATE STREAM IF NOT EXISTS ST_REF_FX_RATES ON TABLE REF_FX_RATES APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.REF_FX_RATES';
+
+-- Customers
+CREATE STREAM IF NOT EXISTS ST_CUS_CUSTOMERS ON TABLE CUS_CUSTOMERS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.CUS_CUSTOMERS';
+CREATE STREAM IF NOT EXISTS ST_CUS_CUSTOMER_ADDRESSES ON TABLE CUS_CUSTOMER_ADDRESSES APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.CUS_CUSTOMER_ADDRESSES';
+CREATE STREAM IF NOT EXISTS ST_CUS_CONSENT ON TABLE CUS_CONSENT APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.CUS_CONSENT';
+
+-- Finance
+CREATE STREAM IF NOT EXISTS ST_FIN_ACCOUNTS ON TABLE FIN_ACCOUNTS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.FIN_ACCOUNTS';
+CREATE STREAM IF NOT EXISTS ST_FIN_TRANSACTIONS ON TABLE FIN_TRANSACTIONS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.FIN_TRANSACTIONS';
+CREATE STREAM IF NOT EXISTS ST_FIN_GL_ENTRIES ON TABLE FIN_GL_ENTRIES APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.FIN_GL_ENTRIES';
+CREATE STREAM IF NOT EXISTS ST_FIN_FX_CONVERSIONS ON TABLE FIN_FX_CONVERSIONS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.FIN_FX_CONVERSIONS';
+CREATE STREAM IF NOT EXISTS ST_FIN_BUDGETS ON TABLE FIN_BUDGETS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.FIN_BUDGETS';
+
+-- Lending
+CREATE STREAM IF NOT EXISTS ST_LND_LOANS ON TABLE LND_LOANS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.LND_LOANS';
+CREATE STREAM IF NOT EXISTS ST_LND_LOAN_SCHEDULE ON TABLE LND_LOAN_SCHEDULE APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.LND_LOAN_SCHEDULE';
+CREATE STREAM IF NOT EXISTS ST_LND_LOAN_PAYMENTS ON TABLE LND_LOAN_PAYMENTS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.LND_LOAN_PAYMENTS';
+CREATE STREAM IF NOT EXISTS ST_LND_CREDIT_SCORES ON TABLE LND_CREDIT_SCORES APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.LND_CREDIT_SCORES';
+
+-- Cards
+CREATE STREAM IF NOT EXISTS ST_CRD_CARDS ON TABLE CRD_CARDS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.CRD_CARDS';
+CREATE STREAM IF NOT EXISTS ST_CRD_CARD_TRANSACTIONS ON TABLE CRD_CARD_TRANSACTIONS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.CRD_CARD_TRANSACTIONS';
+CREATE STREAM IF NOT EXISTS ST_CRD_DISPUTES ON TABLE CRD_DISPUTES APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.CRD_DISPUTES';
+
+-- Sales
+CREATE STREAM IF NOT EXISTS ST_SLS_LEADS ON TABLE SLS_LEADS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.SLS_LEADS';
+CREATE STREAM IF NOT EXISTS ST_SLS_OPPORTUNITIES ON TABLE SLS_OPPORTUNITIES APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.SLS_OPPORTUNITIES';
+CREATE STREAM IF NOT EXISTS ST_SLS_PRODUCT_CONTRACTS ON TABLE SLS_PRODUCT_CONTRACTS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.SLS_PRODUCT_CONTRACTS';
+CREATE STREAM IF NOT EXISTS ST_SLS_SALES_TARGETS ON TABLE SLS_SALES_TARGETS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.SLS_SALES_TARGETS';
+
+-- Marketing
+CREATE STREAM IF NOT EXISTS ST_MKT_CAMPAIGNS ON TABLE MKT_CAMPAIGNS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.MKT_CAMPAIGNS';
+CREATE STREAM IF NOT EXISTS ST_MKT_CAMPAIGN_EVENTS ON TABLE MKT_CAMPAIGN_EVENTS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.MKT_CAMPAIGN_EVENTS';
+
+-- Risk and compliance
+CREATE STREAM IF NOT EXISTS ST_RSK_KYC_REVIEWS ON TABLE RSK_KYC_REVIEWS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.RSK_KYC_REVIEWS';
+CREATE STREAM IF NOT EXISTS ST_RSK_AML_ALERTS ON TABLE RSK_AML_ALERTS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.RSK_AML_ALERTS';
+CREATE STREAM IF NOT EXISTS ST_RSK_COMPLAINTS ON TABLE RSK_COMPLAINTS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.RSK_COMPLAINTS';
+
+-- Customer support
+CREATE STREAM IF NOT EXISTS ST_SUP_SUPPORT_TICKETS ON TABLE SUP_SUPPORT_TICKETS APPEND_ONLY = TRUE
+    COMMENT = 'Append-only stream feeding BRONZE.SUP_SUPPORT_TICKETS';
+
+
+/*-----------------------------------------------------------------------------
+  3. Grants for the pipeline owner (database roles -> functional role)
+
+  RAW and BRONZE are managed access, so SYSADMIN (their owner) grants.
+  RL_DB_RW_AR already covers reading RAW and writing BRONZE tables, but
+  streams and CREATE TASK are not part of it.
+
+  Following the pattern of the standard provisioning, each privilege lives in
+  a schema-scoped database role rather than being granted to the functional
+  role directly. The database roles are the grantable unit; FR_DATA_ENGINEER
+  only receives them.
+
+  | Database role                   | Privilege                           |
+  |---------------------------------|-------------------------------------|
+  | RL_SC_RAW_STREAM_RO_AR          | SELECT on RAW streams               |
+  | RL_SC_BRONZE_STREAM_RO_AR       | SELECT on BRONZE streams (SILVER)   |
+  | RL_SC_BRONZE_TASK_AR            | CREATE TASK on BRONZE               |
+
+  BRONZE has no streams yet; its role is created now so the SILVER feed only
+  needs a stream, not a grant change. FUTURE grants cover streams added later.
+-----------------------------------------------------------------------------*/
+/*
+CREATE DATABASE ROLE IF NOT EXISTS PROD_ACME.RL_SC_RAW_STREAM_RO_AR
+    COMMENT = 'Read the append-only streams of PROD_ACME.RAW';
+CREATE DATABASE ROLE IF NOT EXISTS PROD_ACME.RL_SC_BRONZE_STREAM_RO_AR
+    COMMENT = 'Read the streams of PROD_ACME.BRONZE (feeds SILVER)';
+
+-- Each role carries the schema USAGE it needs, so it works on its own.
+GRANT USAGE ON SCHEMA PROD_ACME.RAW
+    TO DATABASE ROLE PROD_ACME.RL_SC_RAW_STREAM_RO_AR;
+GRANT SELECT ON ALL STREAMS    IN SCHEMA PROD_ACME.RAW
+    TO DATABASE ROLE PROD_ACME.RL_SC_RAW_STREAM_RO_AR;
+GRANT SELECT ON FUTURE STREAMS IN SCHEMA PROD_ACME.RAW
+    TO DATABASE ROLE PROD_ACME.RL_SC_RAW_STREAM_RO_AR;
+
+GRANT USAGE ON SCHEMA PROD_ACME.BRONZE
+    TO DATABASE ROLE PROD_ACME.RL_SC_BRONZE_STREAM_RO_AR;
+GRANT SELECT ON ALL STREAMS    IN SCHEMA PROD_ACME.BRONZE
+    TO DATABASE ROLE PROD_ACME.RL_SC_BRONZE_STREAM_RO_AR;
+GRANT SELECT ON FUTURE STREAMS IN SCHEMA PROD_ACME.BRONZE
+    TO DATABASE ROLE PROD_ACME.RL_SC_BRONZE_STREAM_RO_AR;
+
+-- Hand the roles to the pipeline owner
+GRANT DATABASE ROLE PROD_ACME.RL_SC_RAW_STREAM_RO_AR    TO ROLE FR_DATA_ENGINEER;
+GRANT DATABASE ROLE PROD_ACME.RL_SC_BRONZE_STREAM_RO_AR TO ROLE FR_DATA_ENGINEER; */
+
+
+/*-----------------------------------------------------------------------------
+  4. Task graph
+
+  ACME_T_BRONZE_ROOT runs every 30 minutes; the 9 domain tasks run after it,
+  in parallel. A domain task is skipped when none of its streams has data.
+-----------------------------------------------------------------------------*/
+
+USE ROLE FR_DATA_ENGINEER;
+USE SCHEMA BRONZE;
+
+CREATE OR REPLACE TASK ACME_T_BRONZE_ROOT
+    WAREHOUSE = WH_ACME_ETL
+    SCHEDULE = '30 MINUTE'
+    COMMENT = 'Root of the RAW to BRONZE task graph'
+AS
+    SELECT 'ACME BRONZE batch start' AS STATUS;
+
+CREATE OR REPLACE TASK ACME_T_BRONZE_REF
+    WAREHOUSE = WH_ACME_ETL
+    COMMENT = 'RAW to BRONZE - Reference data'
+    AFTER ACME_T_BRONZE_ROOT
+    WHEN SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_REF_GEO_ZONES')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_REF_BRANCHES')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_REF_EMPLOYEES')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_REF_PRODUCTS')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_REF_FX_RATES')
+AS
+BEGIN
+    LET v_batch VARCHAR := (SELECT SYSTEM$TASK_RUNTIME_INFO('CURRENT_TASK_GRAPH_RUN_GROUP_ID'));
+    BEGIN
+        INSERT INTO PROD_ACME.BRONZE.REF_GEO_ZONES (ZONE_ID, COUNTRY_CODE, COUNTRY_NAME, REGION, CITY, CURRENCY, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.ZONE_ID,
+                   s.COUNTRY_CODE,
+                   s.COUNTRY_NAME,
+                   s.REGION,
+                   s.CITY,
+                   s.CURRENCY,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_REF_GEO_ZONES s;
+        INSERT INTO PROD_ACME.BRONZE.REF_BRANCHES (BRANCH_ID, BRANCH_NAME, ZONE_ID, COUNTRY_CODE, OPENED_DATE, STATUS, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.BRANCH_ID,
+                   s.BRANCH_NAME,
+                   s.ZONE_ID,
+                   s.COUNTRY_CODE,
+                   s.OPENED_DATE,
+                   s.STATUS,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_REF_BRANCHES s;
+        INSERT INTO PROD_ACME.BRONZE.REF_EMPLOYEES (EMPLOYEE_ID, BRANCH_ID, MANAGER_ID, FIRST_NAME, LAST_NAME, EMAIL, ROLE_TITLE, DEPARTMENT, HIRE_DATE, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.EMPLOYEE_ID,
+                   s.BRANCH_ID,
+                   s.MANAGER_ID,
+                   s.FIRST_NAME,
+                   s.LAST_NAME,
+                   s.EMAIL,
+                   s.ROLE_TITLE,
+                   s.DEPARTMENT,
+                   s.HIRE_DATE,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_REF_EMPLOYEES s;
+        INSERT INTO PROD_ACME.BRONZE.REF_PRODUCTS (PRODUCT_ID, FAMILY, CATEGORY, PRODUCT_NAME, TARGET_CURRENCY, BASE_SPREAD_BPS, ACTIVE_FLAG, LAUNCH_DATE, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.PRODUCT_ID,
+                   s.FAMILY,
+                   s.CATEGORY,
+                   s.PRODUCT_NAME,
+                   s.TARGET_CURRENCY,
+                   s.BASE_SPREAD_BPS,
+                   s.ACTIVE_FLAG,
+                   s.LAUNCH_DATE,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_REF_PRODUCTS s;
+        INSERT INTO PROD_ACME.BRONZE.REF_FX_RATES (CURRENCY, RATE_DATE, RATE_VS_USD, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.CURRENCY,
+                   s.RATE_DATE,
+                   s.RATE_VS_USD,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_REF_FX_RATES s;
+    EXCEPTION
+        WHEN OTHER THEN
+            INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
+                SELECT 'ACME_T_BRONZE_REF', 'Reference data', :SQLERRM;
+            RAISE;
+    END;
+END;
+
+CREATE OR REPLACE TASK ACME_T_BRONZE_CUS
+    WAREHOUSE = WH_ACME_ETL
+    COMMENT = 'RAW to BRONZE - Customers'
+    AFTER ACME_T_BRONZE_ROOT
+    WHEN SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_CUS_CUSTOMERS')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_CUS_CUSTOMER_ADDRESSES')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_CUS_CONSENT')
+AS
+BEGIN
+    LET v_batch VARCHAR := (SELECT SYSTEM$TASK_RUNTIME_INFO('CURRENT_TASK_GRAPH_RUN_GROUP_ID'));
+    BEGIN
+        INSERT INTO PROD_ACME.BRONZE.CUS_CUSTOMERS (CUSTOMER_ID, CUSTOMER_TYPE, SEGMENT, FIRST_NAME, LAST_NAME, COMPANY_NAME, NATIONAL_ID, PASSPORT_NUMBER, EMAIL, PHONE, BIRTH_DATE, ANNUAL_INCOME, LANGUAGE, ONBOARDING_DATE, STATUS, BRANCH_ID, ZONE_ID, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.CUSTOMER_ID,
+                   s.CUSTOMER_TYPE,
+                   s.SEGMENT,
+                   s.FIRST_NAME,
+                   s.LAST_NAME,
+                   s.COMPANY_NAME,
+                   s.NATIONAL_ID,
+                   s.PASSPORT_NUMBER,
+                   s.EMAIL,
+                   s.PHONE,
+                   s.BIRTH_DATE,
+                   s.ANNUAL_INCOME,
+                   s.LANGUAGE,
+                   s.ONBOARDING_DATE,
+                   s.STATUS,
+                   s.BRANCH_ID,
+                   s.ZONE_ID,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_CUS_CUSTOMERS s;
+        INSERT INTO PROD_ACME.BRONZE.CUS_CUSTOMER_ADDRESSES (ADDRESS_ID, CUSTOMER_ID, ADDRESS_TYPE, IS_PRIMARY, STREET_ADDRESS, POSTAL_CODE, CITY, COUNTRY_CODE, ZONE_ID, VALID_FROM, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.ADDRESS_ID,
+                   s.CUSTOMER_ID,
+                   s.ADDRESS_TYPE,
+                   s.IS_PRIMARY,
+                   s.STREET_ADDRESS,
+                   s.POSTAL_CODE,
+                   s.CITY,
+                   s.COUNTRY_CODE,
+                   s.ZONE_ID,
+                   s.VALID_FROM,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_CUS_CUSTOMER_ADDRESSES s;
+        INSERT INTO PROD_ACME.BRONZE.CUS_CONSENT (CONSENT_ID, CUSTOMER_ID, CHANNEL, STATUS, VALID_FROM, VALID_TO, LEGAL_REGIME, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.CONSENT_ID,
+                   s.CUSTOMER_ID,
+                   s.CHANNEL,
+                   s.STATUS,
+                   s.VALID_FROM,
+                   s.VALID_TO,
+                   s.LEGAL_REGIME,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_CUS_CONSENT s;
+    EXCEPTION
+        WHEN OTHER THEN
+            INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
+                SELECT 'ACME_T_BRONZE_CUS', 'Customers', :SQLERRM;
+            RAISE;
+    END;
+END;
+
+CREATE OR REPLACE TASK ACME_T_BRONZE_FIN
+    WAREHOUSE = WH_ACME_ETL
+    COMMENT = 'RAW to BRONZE - Finance'
+    AFTER ACME_T_BRONZE_ROOT
+    WHEN SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_FIN_ACCOUNTS')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_FIN_TRANSACTIONS')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_FIN_GL_ENTRIES')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_FIN_FX_CONVERSIONS')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_FIN_BUDGETS')
+AS
+BEGIN
+    LET v_batch VARCHAR := (SELECT SYSTEM$TASK_RUNTIME_INFO('CURRENT_TASK_GRAPH_RUN_GROUP_ID'));
+    BEGIN
+        INSERT INTO PROD_ACME.BRONZE.FIN_ACCOUNTS (ACCOUNT_ID, CUSTOMER_ID, PRODUCT_ID, BRANCH_ID, ACCOUNT_NUMBER, CURRENCY, OPENED_DATE, STATUS, OPENING_BALANCE, CURRENT_BALANCE, OPENING_BALANCE_USD, CURRENT_BALANCE_USD, _LOADED_AT, _SOURCE_BATCH)
+            WITH latest_rate AS (
+                SELECT CURRENCY, RATE_VS_USD FROM PROD_ACME.RAW.REF_FX_RATES
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY CURRENCY ORDER BY RATE_DATE DESC) = 1)
+            SELECT s.ACCOUNT_ID,
+                   s.CUSTOMER_ID,
+                   s.PRODUCT_ID,
+                   s.BRANCH_ID,
+                   s.ACCOUNT_NUMBER,
+                   s.CURRENCY,
+                   s.OPENED_DATE,
+                   s.STATUS,
+                   s.OPENING_BALANCE,
+                   s.CURRENT_BALANCE,
+                   ROUND(s.OPENING_BALANCE / IFF(s.CURRENCY = 'USD', 1, r1.RATE_VS_USD), 2),
+                   ROUND(s.CURRENT_BALANCE / IFF(s.CURRENCY = 'USD', 1, r1.RATE_VS_USD), 2),
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_FIN_ACCOUNTS s
+            LEFT JOIN latest_rate r1 ON r1.CURRENCY = s.CURRENCY;
+        INSERT INTO PROD_ACME.BRONZE.FIN_TRANSACTIONS (TRANSACTION_ID, ACCOUNT_ID, TRANSACTION_TS, AMOUNT, CURRENCY, CHANNEL, CATEGORY, DESCRIPTION, FX_CONVERSION_ID, AMOUNT_USD, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.TRANSACTION_ID,
+                   s.ACCOUNT_ID,
+                   s.TRANSACTION_TS,
+                   s.AMOUNT,
+                   s.CURRENCY,
+                   s.CHANNEL,
+                   s.CATEGORY,
+                   s.DESCRIPTION,
+                   s.FX_CONVERSION_ID,
+                   ROUND(s.AMOUNT / IFF(s.CURRENCY = 'USD', 1, r1.RATE_VS_USD), 2),
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_FIN_TRANSACTIONS s
+            LEFT JOIN PROD_ACME.RAW.REF_FX_RATES r1
+                   ON r1.CURRENCY = s.CURRENCY AND r1.RATE_DATE = s.TRANSACTION_TS::DATE;
+        INSERT INTO PROD_ACME.BRONZE.FIN_GL_ENTRIES (GL_ENTRY_ID, ENTRY_DATE, ACCOUNT_CODE, COUNTRY_CODE, TRANSACTION_ID, AMOUNT, CURRENCY, ENTRY_SIDE, AMOUNT_USD, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.GL_ENTRY_ID,
+                   s.ENTRY_DATE,
+                   s.ACCOUNT_CODE,
+                   s.COUNTRY_CODE,
+                   s.TRANSACTION_ID,
+                   s.AMOUNT,
+                   s.CURRENCY,
+                   s.ENTRY_SIDE,
+                   ROUND(s.AMOUNT / IFF(s.CURRENCY = 'USD', 1, r1.RATE_VS_USD), 2),
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_FIN_GL_ENTRIES s
+            LEFT JOIN PROD_ACME.RAW.REF_FX_RATES r1
+                   ON r1.CURRENCY = s.CURRENCY AND r1.RATE_DATE = s.ENTRY_DATE;
+        INSERT INTO PROD_ACME.BRONZE.FIN_FX_CONVERSIONS (CONVERSION_ID, CUSTOMER_ID, FROM_ACCOUNT_ID, TO_ACCOUNT_ID, PRODUCT_ID, FROM_CURRENCY, TO_CURRENCY, FROM_AMOUNT, TO_AMOUNT, RATE_APPLIED, SPREAD_BPS, CONVERSION_TS, CHANNEL, FROM_AMOUNT_USD, TO_AMOUNT_USD, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.CONVERSION_ID,
+                   s.CUSTOMER_ID,
+                   s.FROM_ACCOUNT_ID,
+                   s.TO_ACCOUNT_ID,
+                   s.PRODUCT_ID,
+                   s.FROM_CURRENCY,
+                   s.TO_CURRENCY,
+                   s.FROM_AMOUNT,
+                   s.TO_AMOUNT,
+                   s.RATE_APPLIED,
+                   s.SPREAD_BPS,
+                   s.CONVERSION_TS,
+                   s.CHANNEL,
+                   ROUND(s.FROM_AMOUNT / IFF(s.FROM_CURRENCY = 'USD', 1, r1.RATE_VS_USD), 2),
+                   ROUND(s.TO_AMOUNT / IFF(s.TO_CURRENCY = 'USD', 1, r2.RATE_VS_USD), 2),
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_FIN_FX_CONVERSIONS s
+            LEFT JOIN PROD_ACME.RAW.REF_FX_RATES r1
+                   ON r1.CURRENCY = s.FROM_CURRENCY AND r1.RATE_DATE = s.CONVERSION_TS::DATE
+            LEFT JOIN PROD_ACME.RAW.REF_FX_RATES r2
+                   ON r2.CURRENCY = s.TO_CURRENCY AND r2.RATE_DATE = s.CONVERSION_TS::DATE;
+        INSERT INTO PROD_ACME.BRONZE.FIN_BUDGETS (BRANCH_ID, PERIOD, REVENUE_BUDGET_USD, OPEX_BUDGET_USD, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.BRANCH_ID,
+                   s.PERIOD,
+                   s.REVENUE_BUDGET_USD,
+                   s.OPEX_BUDGET_USD,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_FIN_BUDGETS s;
+    EXCEPTION
+        WHEN OTHER THEN
+            INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
+                SELECT 'ACME_T_BRONZE_FIN', 'Finance', :SQLERRM;
+            RAISE;
+    END;
+END;
+
+CREATE OR REPLACE TASK ACME_T_BRONZE_LND
+    WAREHOUSE = WH_ACME_ETL
+    COMMENT = 'RAW to BRONZE - Lending'
+    AFTER ACME_T_BRONZE_ROOT
+    WHEN SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_LND_LOANS')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_LND_LOAN_SCHEDULE')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_LND_LOAN_PAYMENTS')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_LND_CREDIT_SCORES')
+AS
+BEGIN
+    LET v_batch VARCHAR := (SELECT SYSTEM$TASK_RUNTIME_INFO('CURRENT_TASK_GRAPH_RUN_GROUP_ID'));
+    BEGIN
+        INSERT INTO PROD_ACME.BRONZE.LND_LOANS (LOAN_ID, CUSTOMER_ID, ACCOUNT_ID, PRODUCT_ID, PRINCIPAL, INTEREST_RATE, TERM_MONTHS, ORIGINATION_DATE, CURRENCY, STATUS, OUTSTANDING, PRINCIPAL_USD, OUTSTANDING_USD, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.LOAN_ID,
+                   s.CUSTOMER_ID,
+                   s.ACCOUNT_ID,
+                   s.PRODUCT_ID,
+                   s.PRINCIPAL,
+                   s.INTEREST_RATE,
+                   s.TERM_MONTHS,
+                   s.ORIGINATION_DATE,
+                   s.CURRENCY,
+                   s.STATUS,
+                   s.OUTSTANDING,
+                   ROUND(s.PRINCIPAL / IFF(s.CURRENCY = 'USD', 1, r1.RATE_VS_USD), 2),
+                   ROUND(s.OUTSTANDING / IFF(s.CURRENCY = 'USD', 1, r1.RATE_VS_USD), 2),
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_LND_LOANS s
+            LEFT JOIN PROD_ACME.RAW.REF_FX_RATES r1
+                   ON r1.CURRENCY = s.CURRENCY AND r1.RATE_DATE = s.ORIGINATION_DATE;
+        INSERT INTO PROD_ACME.BRONZE.LND_LOAN_SCHEDULE (LOAN_ID, INSTALLMENT_NO, DUE_DATE, PRINCIPAL_DUE, INTEREST_DUE, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.LOAN_ID,
+                   s.INSTALLMENT_NO,
+                   s.DUE_DATE,
+                   s.PRINCIPAL_DUE,
+                   s.INTEREST_DUE,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_LND_LOAN_SCHEDULE s;
+        INSERT INTO PROD_ACME.BRONZE.LND_LOAN_PAYMENTS (PAYMENT_ID, LOAN_ID, INSTALLMENT_NO, PAYMENT_DATE, PRINCIPAL_PAID, INTEREST_PAID, STATUS, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.PAYMENT_ID,
+                   s.LOAN_ID,
+                   s.INSTALLMENT_NO,
+                   s.PAYMENT_DATE,
+                   s.PRINCIPAL_PAID,
+                   s.INTEREST_PAID,
+                   s.STATUS,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_LND_LOAN_PAYMENTS s;
+        INSERT INTO PROD_ACME.BRONZE.LND_CREDIT_SCORES (SCORE_ID, CUSTOMER_ID, SCORE, BUREAU_DATE, BAND, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.SCORE_ID,
+                   s.CUSTOMER_ID,
+                   s.SCORE,
+                   s.BUREAU_DATE,
+                   s.BAND,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_LND_CREDIT_SCORES s;
+    EXCEPTION
+        WHEN OTHER THEN
+            INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
+                SELECT 'ACME_T_BRONZE_LND', 'Lending', :SQLERRM;
+            RAISE;
+    END;
+END;
+
+CREATE OR REPLACE TASK ACME_T_BRONZE_CRD
+    WAREHOUSE = WH_ACME_ETL
+    COMMENT = 'RAW to BRONZE - Cards'
+    AFTER ACME_T_BRONZE_ROOT
+    WHEN SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_CRD_CARDS')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_CRD_CARD_TRANSACTIONS')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_CRD_DISPUTES')
+AS
+BEGIN
+    LET v_batch VARCHAR := (SELECT SYSTEM$TASK_RUNTIME_INFO('CURRENT_TASK_GRAPH_RUN_GROUP_ID'));
+    BEGIN
+        INSERT INTO PROD_ACME.BRONZE.CRD_CARDS (CARD_ID, CUSTOMER_ID, ACCOUNT_ID, PRODUCT_ID, PAN, CARD_TYPE, NETWORK, ISSUE_DATE, EXPIRY_DATE, STATUS, CREDIT_LIMIT, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.CARD_ID,
+                   s.CUSTOMER_ID,
+                   s.ACCOUNT_ID,
+                   s.PRODUCT_ID,
+                   s.PAN,
+                   s.CARD_TYPE,
+                   s.NETWORK,
+                   s.ISSUE_DATE,
+                   s.EXPIRY_DATE,
+                   s.STATUS,
+                   s.CREDIT_LIMIT,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_CRD_CARDS s;
+        INSERT INTO PROD_ACME.BRONZE.CRD_CARD_TRANSACTIONS (CARD_TXN_ID, CARD_ID, TXN_TS, MERCHANT_NAME, MCC, AMOUNT, CURRENCY, STATUS, AMOUNT_USD, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.CARD_TXN_ID,
+                   s.CARD_ID,
+                   s.TXN_TS,
+                   s.MERCHANT_NAME,
+                   s.MCC,
+                   s.AMOUNT,
+                   s.CURRENCY,
+                   s.STATUS,
+                   ROUND(s.AMOUNT / IFF(s.CURRENCY = 'USD', 1, r1.RATE_VS_USD), 2),
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_CRD_CARD_TRANSACTIONS s
+            LEFT JOIN PROD_ACME.RAW.REF_FX_RATES r1
+                   ON r1.CURRENCY = s.CURRENCY AND r1.RATE_DATE = s.TXN_TS::DATE;
+        INSERT INTO PROD_ACME.BRONZE.CRD_DISPUTES (DISPUTE_ID, CARD_TXN_ID, OPENED_DATE, REASON, STATUS, RESOLUTION_DAYS, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.DISPUTE_ID,
+                   s.CARD_TXN_ID,
+                   s.OPENED_DATE,
+                   s.REASON,
+                   s.STATUS,
+                   s.RESOLUTION_DAYS,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_CRD_DISPUTES s;
+    EXCEPTION
+        WHEN OTHER THEN
+            INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
+                SELECT 'ACME_T_BRONZE_CRD', 'Cards', :SQLERRM;
+            RAISE;
+    END;
+END;
+
+CREATE OR REPLACE TASK ACME_T_BRONZE_SLS
+    WAREHOUSE = WH_ACME_ETL
+    COMMENT = 'RAW to BRONZE - Sales'
+    AFTER ACME_T_BRONZE_ROOT
+    WHEN SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_SLS_LEADS')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_SLS_OPPORTUNITIES')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_SLS_PRODUCT_CONTRACTS')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_SLS_SALES_TARGETS')
+AS
+BEGIN
+    LET v_batch VARCHAR := (SELECT SYSTEM$TASK_RUNTIME_INFO('CURRENT_TASK_GRAPH_RUN_GROUP_ID'));
+    BEGIN
+        INSERT INTO PROD_ACME.BRONZE.SLS_LEADS (LEAD_ID, EMPLOYEE_ID, CAMPAIGN_ID, FIRST_NAME, LAST_NAME, EMAIL, PHONE, SOURCE, STATUS, CREATED_DATE, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.LEAD_ID,
+                   s.EMPLOYEE_ID,
+                   s.CAMPAIGN_ID,
+                   s.FIRST_NAME,
+                   s.LAST_NAME,
+                   s.EMAIL,
+                   s.PHONE,
+                   s.SOURCE,
+                   s.STATUS,
+                   s.CREATED_DATE,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_SLS_LEADS s;
+        INSERT INTO PROD_ACME.BRONZE.SLS_OPPORTUNITIES (OPPORTUNITY_ID, LEAD_ID, PRODUCT_ID, STAGE, AMOUNT_USD, PROBABILITY, CREATED_DATE, CLOSE_DATE, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.OPPORTUNITY_ID,
+                   s.LEAD_ID,
+                   s.PRODUCT_ID,
+                   s.STAGE,
+                   s.AMOUNT_USD,
+                   s.PROBABILITY,
+                   s.CREATED_DATE,
+                   s.CLOSE_DATE,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_SLS_OPPORTUNITIES s;
+        INSERT INTO PROD_ACME.BRONZE.SLS_PRODUCT_CONTRACTS (CONTRACT_ID, OPPORTUNITY_ID, CUSTOMER_ID, PRODUCT_ID, SIGNED_AMOUNT_USD, SIGNED_DATE, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.CONTRACT_ID,
+                   s.OPPORTUNITY_ID,
+                   s.CUSTOMER_ID,
+                   s.PRODUCT_ID,
+                   s.SIGNED_AMOUNT_USD,
+                   s.SIGNED_DATE,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_SLS_PRODUCT_CONTRACTS s;
+        INSERT INTO PROD_ACME.BRONZE.SLS_SALES_TARGETS (EMPLOYEE_ID, PERIOD, TARGET_AMOUNT_USD, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.EMPLOYEE_ID,
+                   s.PERIOD,
+                   s.TARGET_AMOUNT_USD,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_SLS_SALES_TARGETS s;
+    EXCEPTION
+        WHEN OTHER THEN
+            INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
+                SELECT 'ACME_T_BRONZE_SLS', 'Sales', :SQLERRM;
+            RAISE;
+    END;
+END;
+
+CREATE OR REPLACE TASK ACME_T_BRONZE_MKT
+    WAREHOUSE = WH_ACME_ETL
+    COMMENT = 'RAW to BRONZE - Marketing'
+    AFTER ACME_T_BRONZE_ROOT
+    WHEN SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_MKT_CAMPAIGNS')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_MKT_CAMPAIGN_EVENTS')
+AS
+BEGIN
+    LET v_batch VARCHAR := (SELECT SYSTEM$TASK_RUNTIME_INFO('CURRENT_TASK_GRAPH_RUN_GROUP_ID'));
+    BEGIN
+        INSERT INTO PROD_ACME.BRONZE.MKT_CAMPAIGNS (CAMPAIGN_ID, NAME, CHANNEL, BUDGET_USD, START_DATE, END_DATE, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.CAMPAIGN_ID,
+                   s.NAME,
+                   s.CHANNEL,
+                   s.BUDGET_USD,
+                   s.START_DATE,
+                   s.END_DATE,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_MKT_CAMPAIGNS s;
+        INSERT INTO PROD_ACME.BRONZE.MKT_CAMPAIGN_EVENTS (EVENT_ID, CAMPAIGN_ID, CUSTOMER_ID, EVENT_TYPE, EVENT_TS, CHANNEL, REVENUE_USD, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.EVENT_ID,
+                   s.CAMPAIGN_ID,
+                   s.CUSTOMER_ID,
+                   s.EVENT_TYPE,
+                   s.EVENT_TS,
+                   s.CHANNEL,
+                   s.REVENUE_USD,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_MKT_CAMPAIGN_EVENTS s;
+    EXCEPTION
+        WHEN OTHER THEN
+            INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
+                SELECT 'ACME_T_BRONZE_MKT', 'Marketing', :SQLERRM;
+            RAISE;
+    END;
+END;
+
+CREATE OR REPLACE TASK ACME_T_BRONZE_RSK
+    WAREHOUSE = WH_ACME_ETL
+    COMMENT = 'RAW to BRONZE - Risk and compliance'
+    AFTER ACME_T_BRONZE_ROOT
+    WHEN SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_RSK_KYC_REVIEWS')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_RSK_AML_ALERTS')
+     OR SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_RSK_COMPLAINTS')
+AS
+BEGIN
+    LET v_batch VARCHAR := (SELECT SYSTEM$TASK_RUNTIME_INFO('CURRENT_TASK_GRAPH_RUN_GROUP_ID'));
+    BEGIN
+        INSERT INTO PROD_ACME.BRONZE.RSK_KYC_REVIEWS (KYC_ID, CUSTOMER_ID, EMPLOYEE_ID, REVIEW_DATE, RISK_RATING, OUTCOME, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.KYC_ID,
+                   s.CUSTOMER_ID,
+                   s.EMPLOYEE_ID,
+                   s.REVIEW_DATE,
+                   s.RISK_RATING,
+                   s.OUTCOME,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_RSK_KYC_REVIEWS s;
+        INSERT INTO PROD_ACME.BRONZE.RSK_AML_ALERTS (ALERT_ID, CUSTOMER_ID, TRANSACTION_ID, RULE_CODE, SCORE, STATUS, CREATED_DATE, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.ALERT_ID,
+                   s.CUSTOMER_ID,
+                   s.TRANSACTION_ID,
+                   s.RULE_CODE,
+                   s.SCORE,
+                   s.STATUS,
+                   s.CREATED_DATE,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_RSK_AML_ALERTS s;
+        INSERT INTO PROD_ACME.BRONZE.RSK_COMPLAINTS (COMPLAINT_ID, CUSTOMER_ID, BRANCH_ID, CATEGORY, DESCRIPTION, OPENED_DATE, STATUS, RESOLUTION_DAYS, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.COMPLAINT_ID,
+                   s.CUSTOMER_ID,
+                   s.BRANCH_ID,
+                   s.CATEGORY,
+                   s.DESCRIPTION,
+                   s.OPENED_DATE,
+                   s.STATUS,
+                   s.RESOLUTION_DAYS,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_RSK_COMPLAINTS s;
+    EXCEPTION
+        WHEN OTHER THEN
+            INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
+                SELECT 'ACME_T_BRONZE_RSK', 'Risk and compliance', :SQLERRM;
+            RAISE;
+    END;
+END;
+
+CREATE OR REPLACE TASK ACME_T_BRONZE_SUP
+    WAREHOUSE = WH_ACME_ETL
+    COMMENT = 'RAW to BRONZE - Customer support'
+    AFTER ACME_T_BRONZE_ROOT
+    WHEN SYSTEM$STREAM_HAS_DATA('PROD_ACME.RAW.ST_SUP_SUPPORT_TICKETS')
+AS
+BEGIN
+    LET v_batch VARCHAR := (SELECT SYSTEM$TASK_RUNTIME_INFO('CURRENT_TASK_GRAPH_RUN_GROUP_ID'));
+    BEGIN
+        INSERT INTO PROD_ACME.BRONZE.SUP_SUPPORT_TICKETS (TICKET_ID, CUSTOMER_ID, CHANNEL, PRIORITY, SUBJECT, OPENED_TS, CLOSED_TS, SLA_MET, _LOADED_AT, _SOURCE_BATCH)
+            SELECT s.TICKET_ID,
+                   s.CUSTOMER_ID,
+                   s.CHANNEL,
+                   s.PRIORITY,
+                   s.SUBJECT,
+                   s.OPENED_TS,
+                   s.CLOSED_TS,
+                   s.SLA_MET,
+                   CURRENT_TIMESTAMP(),
+                   :v_batch
+            FROM PROD_ACME.RAW.ST_SUP_SUPPORT_TICKETS s;
+    EXCEPTION
+        WHEN OTHER THEN
+            INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
+                SELECT 'ACME_T_BRONZE_SUP', 'Customer support', :SQLERRM;
+            RAISE;
+    END;
+END;
+
+
+/*-----------------------------------------------------------------------------
+  5. Resume the graph
+
+  Children are resumed first and the root last: a suspended root means the
+  graph never runs.
+-----------------------------------------------------------------------------*/
+
+ALTER TASK ACME_T_BRONZE_REF RESUME;
+ALTER TASK ACME_T_BRONZE_CUS RESUME;
+ALTER TASK ACME_T_BRONZE_FIN RESUME;
+ALTER TASK ACME_T_BRONZE_LND RESUME;
+ALTER TASK ACME_T_BRONZE_CRD RESUME;
+ALTER TASK ACME_T_BRONZE_SLS RESUME;
+ALTER TASK ACME_T_BRONZE_MKT RESUME;
+ALTER TASK ACME_T_BRONZE_RSK RESUME;
+ALTER TASK ACME_T_BRONZE_SUP RESUME;
+
+ALTER TASK ACME_T_BRONZE_ROOT RESUME;
+
+
+/*-----------------------------------------------------------------------------
+  6. First load
+
+  The generator already filled RAW, so every stream has data. Run the graph
+  once by hand instead of waiting for the schedule.
+-----------------------------------------------------------------------------*/
+
+EXECUTE TASK ACME_T_BRONZE_ROOT;
+
+
+/*-----------------------------------------------------------------------------
+  7. Verification
+-----------------------------------------------------------------------------*/
+
+SELECT NAME, STATE, SCHEDULED_TIME, COMPLETED_TIME, ERROR_MESSAGE
+FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY(
+        SCHEDULED_TIME_RANGE_START => DATEADD(hour, -2, CURRENT_TIMESTAMP())))
+WHERE NAME LIKE 'ACME_T_BRONZE%'
+ORDER BY SCHEDULED_TIME DESC, NAME;
+
+SELECT * FROM GOVERNANCE.LOGS.ETL_ERRORS ORDER BY ERROR_TS DESC LIMIT 20;
+
+-- RAW and BRONZE row counts side by side (DIFF must be 0 once the graph ran)
+SELECT COALESCE(r.TABLE_NAME, b.TABLE_NAME) AS TABLE_NAME,
+       r.ROW_COUNT AS RAW_ROWS, b.ROW_COUNT AS BRONZE_ROWS,
+       COALESCE(b.ROW_COUNT, 0) - COALESCE(r.ROW_COUNT, 0) AS DIFF
+FROM (SELECT TABLE_NAME, ROW_COUNT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'RAW') r
+FULL OUTER JOIN
+     (SELECT TABLE_NAME, ROW_COUNT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'BRONZE') b
+  ON b.TABLE_NAME = r.TABLE_NAME
+ORDER BY TABLE_NAME;
+
+-- USD conversion coverage: MISSING_USD must be 0
+SELECT COUNT_IF(AMOUNT_USD IS NULL) AS MISSING_USD, COUNT(*) AS ROWS_
+FROM PROD_ACME.BRONZE.FIN_TRANSACTIONS;
+
+-- RAW to BRONZE reconciliation, per currency.
+-- Do not sum AMOUNT across a country: a country's GL holds its local
+-- currency plus the FX wallet currencies of its customers, so a mixed-currency
+-- total is meaningless. Group by currency for the local amount; AMOUNT_USD is
+-- the only figure that is comparable across currencies.
+-- Every row must report DIFF_ROWS = 0 and DIFF_LOCAL = 0.
+SELECT r.CURRENCY,
+       r.ROWS_ AS RAW_ROWS, b.ROWS_ AS BRONZE_ROWS, b.ROWS_ - r.ROWS_ AS DIFF_ROWS,
+       r.LOCAL_TOTAL AS RAW_LOCAL, b.LOCAL_TOTAL AS BRONZE_LOCAL,
+       b.LOCAL_TOTAL - r.LOCAL_TOTAL AS DIFF_LOCAL,
+       b.USD_TOTAL AS BRONZE_USD
+FROM (SELECT CURRENCY, COUNT(*) AS ROWS_, SUM(AMOUNT) AS LOCAL_TOTAL
+      FROM PROD_ACME.RAW.FIN_GL_ENTRIES GROUP BY CURRENCY) r
+FULL OUTER JOIN
+     (SELECT CURRENCY, COUNT(*) AS ROWS_, SUM(AMOUNT) AS LOCAL_TOTAL,
+             SUM(AMOUNT_USD) AS USD_TOTAL
+      FROM PROD_ACME.BRONZE.FIN_GL_ENTRIES GROUP BY CURRENCY) b
+  ON b.CURRENCY = r.CURRENCY
+ORDER BY ABS(COALESCE(DIFF_LOCAL, 0)) DESC, r.CURRENCY;
+
+-- Daily GL position per country, in USD only (comparable across currencies)
+SELECT g.COUNTRY_CODE, g.ENTRY_DATE, COUNT(*) AS ENTRIES, SUM(g.AMOUNT_USD) AS GL_USD
+FROM PROD_ACME.BRONZE.FIN_GL_ENTRIES g
+GROUP BY 1, 2
+ORDER BY 2 DESC, 1
+LIMIT 20;

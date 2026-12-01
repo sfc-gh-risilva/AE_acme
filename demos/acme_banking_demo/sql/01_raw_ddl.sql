@@ -1,0 +1,443 @@
+/*=============================================================================
+  ACME Bank demo - 01 RAW tables
+
+  Creates the 30 RAW tables of PROD_ACME (technical_info.md section 3) and
+  tags their PII columns:
+    - PII_CATEGORY column tags drive the masking policies (00_governance_setup.sql)
+    - PROJ_RESTRICTED on NATIONAL_ID, PASSPORT_NUMBER and PAN blocks projection
+    - SENSITIVITY_LEVEL on each table, applied before dbt so it propagates
+
+  Prerequisites: sql/00_platform_setup.sql and sql/00_governance_setup.sql.
+  Role: SYSADMIN (owner of the RAW schema; it inherits APPLY TAG from FR_BANK_ADMIN).
+  Idempotent: CREATE TABLE IF NOT EXISTS. To change a column, drop the table first.
+
+  Conventions
+  - Columns are unquoted UPPER_SNAKE_CASE (matches the ALTER TABLE examples in
+    technical_info.md 6.3). BRONZE adds _LOADED_AT and _SOURCE_BATCH.
+  - Keys are NUMBER. PRIMARY KEY is declared for documentation (not enforced).
+  - Money in transactional tables is in the account's local currency;
+    sales, marketing and budget amounts are in USD.
+  - ANNUAL_INCOME is NUMBER(38,0) so the NUMBER masking policy matches it.
+=============================================================================*/
+
+USE ROLE SYSADMIN;
+USE WAREHOUSE WH_ACME_GEN;
+USE DATABASE PROD_ACME;
+USE SCHEMA RAW;
+
+
+/*-----------------------------------------------------------------------------
+  1. Reference and master data
+-----------------------------------------------------------------------------*/
+
+CREATE TABLE IF NOT EXISTS REF_GEO_ZONES (
+    ZONE_ID       NUMBER PRIMARY KEY,
+    COUNTRY_CODE  VARCHAR(2),
+    COUNTRY_NAME  VARCHAR,
+    REGION        VARCHAR,
+    CITY          VARCHAR,
+    CURRENCY      VARCHAR(3)
+) COMMENT = 'Country and city zones; source of the RLS country mapping';
+
+CREATE TABLE IF NOT EXISTS REF_BRANCHES (
+    BRANCH_ID     NUMBER PRIMARY KEY,
+    BRANCH_NAME   VARCHAR,
+    ZONE_ID       NUMBER,
+    COUNTRY_CODE  VARCHAR(2),
+    OPENED_DATE   DATE,
+    STATUS        VARCHAR
+) COMMENT = 'Bank branches (150); FK ZONE_ID';
+
+CREATE TABLE IF NOT EXISTS REF_EMPLOYEES (
+    EMPLOYEE_ID   NUMBER PRIMARY KEY,
+    BRANCH_ID     NUMBER,
+    MANAGER_ID    NUMBER,
+    FIRST_NAME    VARCHAR(80) WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'QUASI_ID'),
+    LAST_NAME     VARCHAR(80) WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'QUASI_ID'),
+    EMAIL         VARCHAR(160) WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'QUASI_ID'),
+    ROLE_TITLE    VARCHAR,
+    DEPARTMENT    VARCHAR,
+    HIRE_DATE     DATE
+) COMMENT = 'Bank employees; FK BRANCH_ID, MANAGER_ID (self)';
+
+CREATE TABLE IF NOT EXISTS REF_PRODUCTS (
+    PRODUCT_ID       NUMBER PRIMARY KEY,
+    FAMILY           VARCHAR,
+    CATEGORY         VARCHAR,
+    PRODUCT_NAME     VARCHAR,
+    TARGET_CURRENCY  VARCHAR(3),
+    BASE_SPREAD_BPS  NUMBER,
+    ACTIVE_FLAG      BOOLEAN,
+    LAUNCH_DATE      DATE
+) COMMENT = 'Product catalogue; currency exchange products 36-45 are one per target currency';
+
+CREATE TABLE IF NOT EXISTS REF_FX_RATES (
+    CURRENCY      VARCHAR(3),
+    RATE_DATE     DATE,
+    RATE_VS_USD   NUMBER(18,6),
+    PRIMARY KEY (CURRENCY, RATE_DATE)
+) COMMENT = 'Daily rate: local currency units per 1 USD. USD itself has no row';
+
+CREATE TABLE IF NOT EXISTS CUS_CUSTOMERS (
+    CUSTOMER_ID      NUMBER PRIMARY KEY,
+    CUSTOMER_TYPE    VARCHAR,
+    SEGMENT          VARCHAR,
+    FIRST_NAME       VARCHAR(80)  WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'QUASI_ID'),
+    LAST_NAME        VARCHAR(80)  WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'QUASI_ID'),
+    COMPANY_NAME     VARCHAR(160) WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'QUASI_ID'),
+    NATIONAL_ID      VARCHAR(40)  WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'IDENTIFIER',
+                                            GOVERNANCE.TAGS.PROJ_RESTRICTED = 'restricted'),
+    PASSPORT_NUMBER  VARCHAR(40)  WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'IDENTIFIER',
+                                            GOVERNANCE.TAGS.PROJ_RESTRICTED = 'restricted'),
+    EMAIL            VARCHAR(160) WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'QUASI_ID'),
+    PHONE            VARCHAR(40)  WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'QUASI_ID'),
+    BIRTH_DATE       DATE         WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'SENSITIVE'),
+    ANNUAL_INCOME    NUMBER(38,0) WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'SENSITIVE'),
+    LANGUAGE         VARCHAR(2),
+    ONBOARDING_DATE  DATE,
+    STATUS           VARCHAR,
+    BRANCH_ID        NUMBER,
+    ZONE_ID          NUMBER
+) COMMENT = 'Customer master (CRM); full PII; ANNUAL_INCOME in USD; FK BRANCH_ID, ZONE_ID';
+
+CREATE TABLE IF NOT EXISTS CUS_CUSTOMER_ADDRESSES (
+    ADDRESS_ID      NUMBER PRIMARY KEY,
+    CUSTOMER_ID     NUMBER,
+    ADDRESS_TYPE    VARCHAR,
+    IS_PRIMARY      BOOLEAN,
+    STREET_ADDRESS  VARCHAR(200) WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'SENSITIVE'),
+    POSTAL_CODE     VARCHAR(20)  WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'SENSITIVE'),
+    CITY            VARCHAR(80)  WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'GEO'),
+    COUNTRY_CODE    VARCHAR(2)   WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'GEO'),
+    ZONE_ID         NUMBER,
+    VALID_FROM      DATE
+) COMMENT = 'Customer addresses; FK CUSTOMER_ID, ZONE_ID';
+
+CREATE TABLE IF NOT EXISTS CUS_CONSENT (
+    CONSENT_ID    NUMBER PRIMARY KEY,
+    CUSTOMER_ID   NUMBER,
+    CHANNEL       VARCHAR,
+    STATUS        VARCHAR,
+    VALID_FROM    TIMESTAMP_NTZ,
+    VALID_TO      TIMESTAMP_NTZ,
+    LEGAL_REGIME  VARCHAR
+) COMMENT = 'Marketing consent per channel; ACTIVE rows have no VALID_TO';
+
+
+/*-----------------------------------------------------------------------------
+  2. Finance
+-----------------------------------------------------------------------------*/
+
+CREATE TABLE IF NOT EXISTS FIN_ACCOUNTS (
+    ACCOUNT_ID       NUMBER PRIMARY KEY,
+    CUSTOMER_ID      NUMBER,
+    PRODUCT_ID       NUMBER,
+    BRANCH_ID        NUMBER,
+    ACCOUNT_NUMBER   VARCHAR(40) WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'FINANCIAL'),
+    CURRENCY         VARCHAR(3),
+    OPENED_DATE      DATE,
+    STATUS           VARCHAR,
+    OPENING_BALANCE  NUMBER(18,2),
+    CURRENT_BALANCE  NUMBER(18,2)
+) COMMENT = 'Accounts; ACCOUNT_NUMBER is the local key (CLABE, CBU, CCI...). CURRENT_BALANCE = OPENING_BALANCE + SUM(FIN_TRANSACTIONS.AMOUNT)';
+
+CREATE TABLE IF NOT EXISTS FIN_TRANSACTIONS (
+    TRANSACTION_ID     NUMBER PRIMARY KEY,
+    ACCOUNT_ID         NUMBER,
+    TRANSACTION_TS     TIMESTAMP_NTZ,
+    AMOUNT             NUMBER(18,2),
+    CURRENCY           VARCHAR(3),
+    CHANNEL            VARCHAR,
+    CATEGORY           VARCHAR,
+    DESCRIPTION        VARCHAR,
+    FX_CONVERSION_ID   NUMBER
+) COMMENT = 'Signed amounts in the account currency; FX conversions post a debit and a credit row';
+
+CREATE TABLE IF NOT EXISTS FIN_GL_ENTRIES (
+    GL_ENTRY_ID     NUMBER PRIMARY KEY,
+    ENTRY_DATE      DATE,
+    ACCOUNT_CODE    VARCHAR,
+    COUNTRY_CODE    VARCHAR(2),
+    TRANSACTION_ID  NUMBER,
+    AMOUNT          NUMBER(18,2),
+    CURRENCY        VARCHAR(3),
+    ENTRY_SIDE      VARCHAR
+) COMMENT = 'General ledger, one entry per transaction with the same signed amount; FK ACCOUNT_CODE to GOVERNANCE.SEED.CHART_OF_ACCOUNTS';
+
+CREATE TABLE IF NOT EXISTS FIN_FX_CONVERSIONS (
+    CONVERSION_ID    NUMBER PRIMARY KEY,
+    CUSTOMER_ID      NUMBER,
+    FROM_ACCOUNT_ID  NUMBER,
+    TO_ACCOUNT_ID    NUMBER,
+    PRODUCT_ID       NUMBER,
+    FROM_CURRENCY    VARCHAR(3),
+    TO_CURRENCY      VARCHAR(3),
+    FROM_AMOUNT      NUMBER(18,2),
+    TO_AMOUNT        NUMBER(18,2),
+    RATE_APPLIED     NUMBER(24,12),
+    SPREAD_BPS       NUMBER,
+    CONVERSION_TS    TIMESTAMP_NTZ,
+    CHANNEL          VARCHAR
+) COMMENT = 'Currency exchange; RATE_APPLIED = cross rate through USD x (1 - SPREAD_BPS/10000); TO_AMOUNT = FROM_AMOUNT x RATE_APPLIED';
+
+CREATE TABLE IF NOT EXISTS FIN_BUDGETS (
+    BRANCH_ID           NUMBER,
+    PERIOD              DATE,
+    REVENUE_BUDGET_USD  NUMBER(18,2),
+    OPEX_BUDGET_USD     NUMBER(18,2),
+    PRIMARY KEY (BRANCH_ID, PERIOD)
+) COMMENT = 'Monthly budget per branch for the last 12 months, in USD';
+
+
+/*-----------------------------------------------------------------------------
+  3. Lending
+-----------------------------------------------------------------------------*/
+
+CREATE TABLE IF NOT EXISTS LND_LOANS (
+    LOAN_ID           NUMBER PRIMARY KEY,
+    CUSTOMER_ID       NUMBER,
+    ACCOUNT_ID        NUMBER,
+    PRODUCT_ID        NUMBER,
+    PRINCIPAL         NUMBER(18,2),
+    INTEREST_RATE     NUMBER(8,4),
+    TERM_MONTHS       NUMBER,
+    ORIGINATION_DATE  DATE,
+    CURRENCY          VARCHAR(3),
+    STATUS            VARCHAR,
+    OUTSTANDING       NUMBER(18,2)
+) COMMENT = 'Loans; INTEREST_RATE is annual in percent; OUTSTANDING = PRINCIPAL - SUM(LND_LOAN_PAYMENTS.PRINCIPAL_PAID)';
+
+CREATE TABLE IF NOT EXISTS LND_LOAN_SCHEDULE (
+    LOAN_ID         NUMBER,
+    INSTALLMENT_NO  NUMBER,
+    DUE_DATE        DATE,
+    PRINCIPAL_DUE   NUMBER(18,2),
+    INTEREST_DUE    NUMBER(18,2),
+    PRIMARY KEY (LOAN_ID, INSTALLMENT_NO)
+) COMMENT = 'Planned installments; principal due sums to the loan principal';
+
+CREATE TABLE IF NOT EXISTS LND_LOAN_PAYMENTS (
+    PAYMENT_ID       NUMBER PRIMARY KEY,
+    LOAN_ID          NUMBER,
+    INSTALLMENT_NO   NUMBER,
+    PAYMENT_DATE     DATE,
+    PRINCIPAL_PAID   NUMBER(18,2),
+    INTEREST_PAID    NUMBER(18,2),
+    STATUS           VARCHAR
+) COMMENT = 'Actual payments against the schedule; STATUS ON_TIME or LATE; missed installments have no row';
+
+CREATE TABLE IF NOT EXISTS LND_CREDIT_SCORES (
+    SCORE_ID     NUMBER PRIMARY KEY,
+    CUSTOMER_ID  NUMBER,
+    SCORE        NUMBER,
+    BUREAU_DATE  DATE,
+    BAND         VARCHAR
+) COMMENT = 'Credit bureau scores (300 to 850)';
+
+
+/*-----------------------------------------------------------------------------
+  4. Cards
+-----------------------------------------------------------------------------*/
+
+CREATE TABLE IF NOT EXISTS CRD_CARDS (
+    CARD_ID        NUMBER PRIMARY KEY,
+    CUSTOMER_ID    NUMBER,
+    ACCOUNT_ID     NUMBER,
+    PRODUCT_ID     NUMBER,
+    PAN            VARCHAR(20) WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'FINANCIAL',
+                                         GOVERNANCE.TAGS.PROJ_RESTRICTED = 'restricted'),
+    CARD_TYPE      VARCHAR,
+    NETWORK        VARCHAR,
+    ISSUE_DATE     DATE,
+    EXPIRY_DATE    DATE,
+    STATUS         VARCHAR,
+    CREDIT_LIMIT   NUMBER(18,2)
+) COMMENT = 'Cards; PAN is projection-restricted';
+
+CREATE TABLE IF NOT EXISTS CRD_CARD_TRANSACTIONS (
+    CARD_TXN_ID    NUMBER PRIMARY KEY,
+    CARD_ID        NUMBER,
+    TXN_TS         TIMESTAMP_NTZ,
+    MERCHANT_NAME  VARCHAR,
+    MCC            VARCHAR(4),
+    AMOUNT         NUMBER(18,2),
+    CURRENCY       VARCHAR(3),
+    STATUS         VARCHAR
+) COMMENT = 'Card purchases in the card account currency';
+
+CREATE TABLE IF NOT EXISTS CRD_DISPUTES (
+    DISPUTE_ID       NUMBER PRIMARY KEY,
+    CARD_TXN_ID      NUMBER,
+    OPENED_DATE      DATE,
+    REASON           VARCHAR,
+    STATUS           VARCHAR,
+    RESOLUTION_DAYS  NUMBER
+) COMMENT = 'Card transaction disputes';
+
+
+/*-----------------------------------------------------------------------------
+  5. Sales
+-----------------------------------------------------------------------------*/
+
+CREATE TABLE IF NOT EXISTS SLS_LEADS (
+    LEAD_ID       NUMBER PRIMARY KEY,
+    EMPLOYEE_ID   NUMBER,
+    CAMPAIGN_ID   NUMBER,
+    FIRST_NAME    VARCHAR(80)  WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'QUASI_ID'),
+    LAST_NAME     VARCHAR(80)  WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'QUASI_ID'),
+    EMAIL         VARCHAR(160) WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'QUASI_ID'),
+    PHONE         VARCHAR(40)  WITH TAG (GOVERNANCE.TAGS.PII_CATEGORY = 'QUASI_ID'),
+    SOURCE        VARCHAR,
+    STATUS        VARCHAR,
+    CREATED_DATE  DATE
+) COMMENT = 'Sales leads; FK EMPLOYEE_ID (owner), CAMPAIGN_ID (source, nullable)';
+
+CREATE TABLE IF NOT EXISTS SLS_OPPORTUNITIES (
+    OPPORTUNITY_ID  NUMBER PRIMARY KEY,
+    LEAD_ID         NUMBER,
+    PRODUCT_ID      NUMBER,
+    STAGE           VARCHAR,
+    AMOUNT_USD      NUMBER(18,2),
+    PROBABILITY     NUMBER(5,2),
+    CREATED_DATE    DATE,
+    CLOSE_DATE      DATE
+) COMMENT = 'Sales opportunities';
+
+CREATE TABLE IF NOT EXISTS SLS_PRODUCT_CONTRACTS (
+    CONTRACT_ID         NUMBER PRIMARY KEY,
+    OPPORTUNITY_ID      NUMBER,
+    CUSTOMER_ID         NUMBER,
+    PRODUCT_ID          NUMBER,
+    SIGNED_AMOUNT_USD   NUMBER(18,2),
+    SIGNED_DATE         DATE
+) COMMENT = 'Signed contracts; OPPORTUNITY_ID is NULL for direct and digital contracts';
+
+CREATE TABLE IF NOT EXISTS SLS_SALES_TARGETS (
+    EMPLOYEE_ID        NUMBER,
+    PERIOD             DATE,
+    TARGET_AMOUNT_USD  NUMBER(18,2),
+    PRIMARY KEY (EMPLOYEE_ID, PERIOD)
+) COMMENT = 'Monthly target per sales officer for the last 12 months: regional contract total / sales officers in the region';
+
+
+/*-----------------------------------------------------------------------------
+  6. Marketing
+-----------------------------------------------------------------------------*/
+
+CREATE TABLE IF NOT EXISTS MKT_CAMPAIGNS (
+    CAMPAIGN_ID  NUMBER PRIMARY KEY,
+    NAME         VARCHAR,
+    CHANNEL      VARCHAR,
+    BUDGET_USD   NUMBER(18,2),
+    START_DATE   DATE,
+    END_DATE     DATE
+) COMMENT = 'Marketing campaigns (EMAIL, SMS, PUSH, PHONE)';
+
+CREATE TABLE IF NOT EXISTS MKT_CAMPAIGN_EVENTS (
+    EVENT_ID     NUMBER PRIMARY KEY,
+    CAMPAIGN_ID  NUMBER,
+    CUSTOMER_ID  NUMBER,
+    EVENT_TYPE   VARCHAR,
+    EVENT_TS     TIMESTAMP_NTZ,
+    CHANNEL      VARCHAR,
+    REVENUE_USD  NUMBER(18,2)
+) COMMENT = 'Impression, click and conversion events; only for customers with active consent on the channel';
+
+
+/*-----------------------------------------------------------------------------
+  7. Risk, compliance and service
+-----------------------------------------------------------------------------*/
+
+CREATE TABLE IF NOT EXISTS RSK_KYC_REVIEWS (
+    KYC_ID       NUMBER PRIMARY KEY,
+    CUSTOMER_ID  NUMBER,
+    EMPLOYEE_ID  NUMBER,
+    REVIEW_DATE  DATE,
+    RISK_RATING  VARCHAR,
+    OUTCOME      VARCHAR
+) COMMENT = 'KYC reviews';
+
+CREATE TABLE IF NOT EXISTS RSK_AML_ALERTS (
+    ALERT_ID        NUMBER PRIMARY KEY,
+    CUSTOMER_ID     NUMBER,
+    TRANSACTION_ID  NUMBER,
+    RULE_CODE       VARCHAR,
+    SCORE           NUMBER(5,2),
+    STATUS          VARCHAR,
+    CREATED_DATE    DATE
+) COMMENT = 'AML alerts; TRANSACTION_ID is optional';
+
+CREATE TABLE IF NOT EXISTS RSK_COMPLAINTS (
+    COMPLAINT_ID     NUMBER PRIMARY KEY,
+    CUSTOMER_ID      NUMBER,
+    BRANCH_ID        NUMBER,
+    CATEGORY         VARCHAR,
+    DESCRIPTION      VARCHAR,
+    OPENED_DATE      DATE,
+    STATUS           VARCHAR,
+    RESOLUTION_DAYS  NUMBER
+) COMMENT = 'Customer complaints; DESCRIPTION feeds the Cortex Search service';
+
+CREATE TABLE IF NOT EXISTS SUP_SUPPORT_TICKETS (
+    TICKET_ID    NUMBER PRIMARY KEY,
+    CUSTOMER_ID  NUMBER,
+    CHANNEL      VARCHAR,
+    PRIORITY     VARCHAR,
+    SUBJECT      VARCHAR,
+    OPENED_TS    TIMESTAMP_NTZ,
+    CLOSED_TS    TIMESTAMP_NTZ,
+    SLA_MET      BOOLEAN
+) COMMENT = 'Helpdesk tickets';
+
+
+/*-----------------------------------------------------------------------------
+  8. Table sensitivity level
+
+  Applied now so the value propagates to BRONZE, SILVER and GOLD when dbt
+  builds them from these tables.
+-----------------------------------------------------------------------------*/
+
+ALTER TABLE CUS_CUSTOMERS          SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'RESTRICTED';
+ALTER TABLE CUS_CUSTOMER_ADDRESSES SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'RESTRICTED';
+ALTER TABLE FIN_ACCOUNTS           SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'RESTRICTED';
+ALTER TABLE CRD_CARDS              SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'RESTRICTED';
+ALTER TABLE RSK_KYC_REVIEWS        SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'RESTRICTED';
+ALTER TABLE RSK_AML_ALERTS         SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'RESTRICTED';
+
+ALTER TABLE FIN_TRANSACTIONS       SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'CONFIDENTIAL';
+ALTER TABLE CRD_CARD_TRANSACTIONS  SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'CONFIDENTIAL';
+ALTER TABLE FIN_FX_CONVERSIONS     SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'CONFIDENTIAL';
+ALTER TABLE LND_LOANS              SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'CONFIDENTIAL';
+ALTER TABLE LND_LOAN_SCHEDULE      SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'CONFIDENTIAL';
+ALTER TABLE LND_LOAN_PAYMENTS      SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'CONFIDENTIAL';
+ALTER TABLE LND_CREDIT_SCORES      SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'CONFIDENTIAL';
+ALTER TABLE CUS_CONSENT            SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'CONFIDENTIAL';
+ALTER TABLE RSK_COMPLAINTS         SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'CONFIDENTIAL';
+ALTER TABLE SUP_SUPPORT_TICKETS    SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'CONFIDENTIAL';
+ALTER TABLE SLS_LEADS              SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'CONFIDENTIAL';
+ALTER TABLE REF_EMPLOYEES          SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'CONFIDENTIAL';
+
+ALTER TABLE FIN_GL_ENTRIES         SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'INTERNAL';
+ALTER TABLE FIN_BUDGETS            SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'INTERNAL';
+ALTER TABLE SLS_OPPORTUNITIES      SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'INTERNAL';
+ALTER TABLE SLS_PRODUCT_CONTRACTS  SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'INTERNAL';
+ALTER TABLE SLS_SALES_TARGETS      SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'INTERNAL';
+ALTER TABLE MKT_CAMPAIGN_EVENTS    SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'INTERNAL';
+ALTER TABLE CRD_DISPUTES           SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'INTERNAL';
+
+ALTER TABLE REF_GEO_ZONES          SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'PUBLIC';
+ALTER TABLE REF_BRANCHES           SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'PUBLIC';
+ALTER TABLE REF_PRODUCTS           SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'PUBLIC';
+ALTER TABLE REF_FX_RATES           SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'PUBLIC';
+ALTER TABLE MKT_CAMPAIGNS          SET TAG GOVERNANCE.TAGS.SENSITIVITY_LEVEL = 'PUBLIC';
+
+
+/*-----------------------------------------------------------------------------
+  9. Verification
+-----------------------------------------------------------------------------*/
+
+SHOW TABLES IN SCHEMA PROD_ACME.RAW;
+
+SELECT TAG_NAME, TAG_VALUE, OBJECT_NAME, COLUMN_NAME
+FROM TABLE(PROD_ACME.INFORMATION_SCHEMA.TAG_REFERENCES_ALL_COLUMNS('PROD_ACME.RAW.CUS_CUSTOMERS', 'TABLE'))
+ORDER BY COLUMN_NAME, TAG_NAME;
