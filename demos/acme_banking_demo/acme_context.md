@@ -101,7 +101,6 @@ Each persona maps to a functional role in Snowflake (see section 4). Personas de
 
 | Service user | Purpose | Authentication | Role |
 |---|---|---|---|
-| `SVC_DBT_DEPLOY` | Deploys and runs the dbt project | Key-pair | `FR_DATA_ENGINEER` |
 | `SVC_ETL_STREAMS` | Runs the RAW → BRONZE tasks | Key-pair | `FR_DATA_ENGINEER` |
 | `SVC_SYNTHETIC_GEN` | Runs the synthetic data generator | Key-pair | `FR_DATA_ENGINEER` (generation only) |
 | `SVC_SAR_APP` | Runtime identity of the SAR app | Snowflake-managed | `FR_APP_CONSUMER` |
@@ -173,7 +172,8 @@ The generator guarantees these invariants, and the validation scripts check them
 | `RL_DB_DDM_FULL_AR` | Sees unmasked PII in the database |
 | `RL_DB_PART_AR` | Sees partially masked PII in the database |
 | `RL_DB_RO_AR` / `RL_DB_RW_AR` | Read-only / read-write on the database (from the standard provisioning) |
-| `RL_PII_*_FULL_AR` / `RL_PII_*_PART_AR` | Per-category PII access (identifier, quasi-identifier, sensitive, geographic) |
+| `RL_PII_*_FULL_AR` / `RL_PII_*_PART_AR` | Per-category PII access (identifier, quasi-identifier, sensitive) |
+| `RL_PII_GEO_FULL_AR` | Bypasses the branch and country row filters; the row access policies test this role, not the masking roles |
 | `RL_SC_RAW_STREAM_RO_AR` / `RL_SC_BRONZE_STREAM_RO_AR` | Read the streams of a schema (pipeline) |
 | `RL_SC_BRONZE_TASK_AR` | Create and own tasks in BRONZE |
 

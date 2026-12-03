@@ -8,7 +8,7 @@ Technical design for the ACME banking demo on `PROD_ACME`. For the business cont
 Synthetic generator (Snowpark + GENERATOR)
         │
         ▼
-PROD_ACME.RAW ──stream+task──▶ PROD_ACME.BRONZE ──dbt──▶ PROD_ACME.SILVER ──dbt / DT──▶ PROD_ACME.GOLD
+PROD_ACME.RAW ──stream+task──▶ PROD_ACME.BRONZE ──DT──▶ PROD_ACME.SILVER ──DT──▶ PROD_ACME.GOLD
                                                                                           │
                                   ┌───────────────────────────────────────────────────────┤
                                   ▼                 ▼                ▼               ▼          ▼
@@ -19,9 +19,9 @@ PROD_ACME.RAW ──stream+task──▶ PROD_ACME.BRONZE ──dbt──▶ PRO
 | Layer | Schema | Purpose | Build mechanism |
 |---|---|---|---|
 | Raw | `RAW` | Data as received, original column names, batch-loaded | Generator writes, stream and task append |
-| Bronze | `BRONZE` | Upper-case column names, typed columns, `_LOADED_AT`, `_SOURCE_BATCH`, UTC timestamps | dbt incremental views/tables, fed by stream |
-| Silver | `SILVER` | Joins, cleansing, SCD2 dimensions, business rules | dbt models and snapshots |
-| Gold | `GOLD` | Facts, dimensions, marts, KPIs, feature table | dbt tables, dynamic tables for near-real-time marts |
+| Bronze | `BRONZE` | Upper-case column names, typed columns, `_LOADED_AT`, `_SOURCE_BATCH`, UTC timestamps, `*_USD` amounts | Tables, fed by streams and tasks |
+| Silver | `SILVER` | Joins, cleansing, derived business rules | Dynamic tables, `TARGET_LAG = DOWNSTREAM` |
+| Gold | `GOLD` | Facts, dimensions, marts, KPIs, feature table | Dynamic tables, `TARGET_LAG = '1 hour'` |
 | Governance | `GOVERNANCE` | Policies, tags, RLS mapping, procedures | SQL scripts, owned by `SYSADMIN` |
 
 Naming:
@@ -40,7 +40,7 @@ Naming:
 | Warehouse | Size | Use |
 |---|---|---|
 | `WH_ACME_GEN` | MEDIUM | Synthetic generation, one-off |
-| `WH_ACME_ETL` | SMALL | Streams, tasks, dbt runs |
+| `WH_ACME_ETL` | SMALL | Streams, tasks and dynamic table refreshes |
 | `WH_ACME_BI` | XSMALL | Dashboards, Streamlit, app queries (auto-suspend 60s) |
 
 - Warehouse access goes through account roles, never direct grants to functional roles. Per warehouse: `RL_WH_ACME_<GEN|ETL|BI>_USAGE_AR` (USAGE) and `RL_WH_ACME_<GEN|ETL|BI>_FULL_AR` (USAGE, OPERATE, MONITOR, MODIFY). `FR_DATA_ENGINEER` gets FULL on GEN and ETL and USAGE on BI; `FR_BANK_ADMIN` gets FULL on all three; every other functional role gets USAGE on BI. Created in section 7 of `sql/00_platform_setup.sql`.
@@ -54,11 +54,11 @@ Row counts are targets. "RAW" holds the original shape, and "BRONZE" adds the st
 | Table | Rows | Key | Notes |
 |---|---|---|---|
 | `REF_GEO_ZONES` | ~120 | `ZONE_ID` | 10 LATAM countries, about 12 cities each, with region (Brazil, Mexico and Central America, Andean, Southern Cone). Source of the RLS mapping. |
-| `REF_BRANCHES` | 150 | `BRANCH_ID` | FK `ZONE_ID`. SCD2 in SILVER. |
+| `REF_BRANCHES` | 150 | `BRANCH_ID` | FK `ZONE_ID`. Type-1 dimension in SILVER. |
 | `REF_EMPLOYEES` | ~2,000 | `EMPLOYEE_ID` | FK `BRANCH_ID`, `MANAGER_ID` (self). |
 | `REF_PRODUCTS` | ~45 | `PRODUCT_ID` | Family and category. Includes the currency exchange family (spot exchange, any pair of the 10 currencies). |
 | `REF_FX_RATES` | ~19,400 | `(CURRENCY, RATE_DATE)` | Daily rates vs USD for 9 currencies (COP, BRL, ARS, CLP, MXN, CRC, UYU, PEN, HNL), 2021 to 2026. Panama uses USD. |
-| `CUS_CUSTOMERS` | ~100,000 | `CUSTOMER_ID` | FK `BRANCH_ID`, `ZONE_ID`. Full PII. SCD2 in SILVER. |
+| `CUS_CUSTOMERS` | ~100,000 | `CUSTOMER_ID` | FK `BRANCH_ID`, `ZONE_ID`. Full PII. Type-1 dimension in SILVER. |
 | `CUS_CUSTOMER_ADDRESSES` | ~110,000 | `ADDRESS_ID` | FK `CUSTOMER_ID`. Sensitive PII. |
 | `CUS_CONSENT` | ~250,000 | `CONSENT_ID` | FK `CUSTOMER_ID`. Channel, status, valid_from, valid_to. |
 
@@ -165,6 +165,8 @@ Row counts are targets. "RAW" holds the original shape, and "BRONZE" adds the st
 | GOLD tables with a `CUSTOMER_ID` column that do not show the aggregation policy in `POLICY_REFERENCES` | 0 |
 | `DIM_CUSTOMER` or `FEAT_CUSTOMER_FEATURES` without the `JOIN_CUSTOMER_AUDIENCE` tag | 0 |
 
+**Where the checks live.** `GOVERNANCE.UTILS.VALIDATE_ACME()` implements checks 1 to 7 (data consistency over RAW) and reports 8 to 12 as PENDING. `GOVERNANCE.UTILS.VALIDATE_ACME_GOVERNANCE()`, created in `sql/06_rls_and_policies.sql`, implements 8 to 12 and returns a DETAIL column naming the offending objects. Both write to `GOVERNANCE.LOGS.VALIDATION_RESULTS`.
+
 ## 5. Pipelines
 
 ### 5.1 RAW to BRONZE (streams and tasks)
@@ -180,21 +182,28 @@ Row counts are targets. "RAW" holds the original shape, and "BRONZE" adds the st
 - Errors go to `GOVERNANCE.LOGS.ETL_ERRORS` and the task fails, so the next run retries.
 - Pipeline privileges that `RL_DB_RW_AR` does not cover (reading streams, `CREATE TASK`) are held by schema-scoped database roles, granted to `FR_DATA_ENGINEER`: `RL_SC_RAW_STREAM_RO_AR`, `RL_SC_BRONZE_STREAM_RO_AR` and `RL_SC_BRONZE_TASK_AR`. Nothing is granted to the functional role directly, and `FUTURE STREAMS` grants cover streams added later.
 
-### 5.2 BRONZE to SILVER and GOLD (dbt)
+### 5.2 BRONZE to SILVER and GOLD (dynamic tables)
 
-- dbt project `acme_banking` is deployed as a dbt project object with `snow dbt deploy`.
-- Models:
-  - **BRONZE:** views over BRONZE tables, exposed as sources.
-  - **SILVER:** `int_*` joins and cleansing; snapshots `snap_customers` and `snap_branches` for SCD2.
-  - **GOLD:** `fct_*`, `dim_*`, `mart_*` and `feat_*` tables.
-- Dynamic tables in GOLD for the KPIs that need sub-hour freshness: `DT_GOLD_DAILY_KPIS` (TARGET_LAG 1 hour) and `DT_GOLD_BRANCH_PERFORMANCE` (TARGET_LAG 1 hour).
-- dbt tests: `unique`, `not_null`, `relationships`, and custom tests for the reconciliation rules in section 4.3.
-- Schedule: a Snowflake task runs `EXECUTE DBT PROJECT ... ARGS = 'build --target prod'` daily at 06:00 UTC, after the BRONZE loads.
+SILVER and GOLD are built entirely with dynamic tables, so there is no transformation tool to deploy and no schedule to maintain: Snowflake works out the dependency order and refreshes only what changed.
+
+- **SILVER** (`sql/04_silver_dynamic_tables.sql`), 19 tables, `TARGET_LAG = DOWNSTREAM`: `INT_CUSTOMERS`, `INT_BRANCHES`, `INT_EMPLOYEES`, `INT_ACCOUNTS`, `INT_TRANSACTIONS`, `INT_GL_ENTRIES`, `INT_FX_CONVERSIONS`, `INT_CARDS`, `INT_CARD_TRANSACTIONS`, `INT_LOANS`, `INT_LOAN_PAYMENTS`, `INT_CONSENT`, `INT_CAMPAIGN_EVENTS`, `INT_OPPORTUNITIES`, `INT_CONTRACTS`, `INT_SUPPORT_TICKETS`, `INT_COMPLAINTS`, `INT_AML_ALERTS`, `INT_KYC_REVIEWS`.
+- **GOLD** (`sql/05_gold_dynamic_tables.sql`), 20 tables, `TARGET_LAG = '1 hour'`: dimensions `DIM_CUSTOMER`, `DIM_BRANCH`, `DIM_PRODUCT`, `DIM_EMPLOYEE`; facts `FCT_TRANSACTIONS`, `FCT_CARD_TRANSACTIONS`, `FCT_FX_CONVERSIONS`, `FCT_GL_ENTRIES`, `FCT_LOAN_PAYMENTS`, `FCT_CAMPAIGN_EVENTS`, `FCT_OPPORTUNITIES`, `FCT_SUPPORT_TICKETS`, `FCT_AML_ALERTS`; marts `MART_DAILY_KPIS`, `MART_BRANCH_PERFORMANCE`, `MART_FINANCE_PL`, `MART_SALES_PIPELINE`, `MART_MARKETING_ROI`, `MART_RISK_COMPLIANCE`; and `FEAT_CUSTOMER_FEATURES`.
+- **Lag strategy.** GOLD is the last layer, and nothing downstream of it is a dynamic table, so the GOLD lags are what drive the graph. SILVER is `DOWNSTREAM` and refreshes only when GOLD needs it. A `DOWNSTREAM` table with no downstream consumer never refreshes and Snowflake issues no warning, which is why GOLD does not use `DOWNSTREAM`.
+- `refresh_mode_reason` in `INFORMATION_SCHEMA.DYNAMIC_TABLES` explains the mode Snowflake resolved for each table.
+- **`REFRESH_MODE` is explicit, not `AUTO`.** `AUTO` resolves to FULL in cases incremental refresh does support, silently. SILVER and the GOLD facts are `INCREMENTAL`; the GOLD dimensions that derive "as of today" values, the marts and the feature table stay `AUTO`. As deployed, `AUTO` resolved to FULL for most of them and to ADAPTIVE for `MART_FINANCE_PL` and `MART_SALES_PIPELINE`, which Snowflake maintains incrementally but reinitialises when a cycle's changes are large. Either is fine because these are the small tables. Setting it explicitly also fails fast: an unsupported definition raises an error at `CREATE` instead of degrading quietly.
+- **Determinism decides the refresh mode.** Incremental refresh needs deterministic expressions in the SELECT list; `CURRENT_DATE` and `CURRENT_TIMESTAMP` are only supported inside `WHERE`, `HAVING` and `QUALIFY`. A single such column makes a table FULL, and a FULL dynamic table exposes no change tracking, so every table downstream of it is forced to FULL too. SILVER therefore contains no `CURRENT_DATE()` at all and stays incremental, which matters because it holds the million-row tables. The "as of today" columns (`AGE_YEARS`, `TENURE_MONTHS`, `YEARS_OPEN`, `DAYS_SINCE_LAST_TRANSACTION`, `IS_CHURNED`) are derived in the GOLD dimensions, which run FULL by design and are small. `IS_NON_PERFORMING` reads the loan status the generator already set, instead of recomputing arrears against today.
+- **Attaching the row access policies does not cost incremental refresh.** Verified on 2026-12-02: with `RLS_BRANCH_SCOPE` and `RLS_COUNTRY_SCOPE` set on both schemas, all 19 SILVER tables and the 9 GOLD facts stayed `INCREMENTAL` (29 incremental, 8 FULL by design, 2 ADAPTIVE). The policies read a mapping table, which can block incremental refresh, but they short-circuit to TRUE for `FR_DATA_ENGINEER` so Snowflake treats them as pass-through for the refresh role.
+- **Four GOLD tables are terminal and nothing downstream consumes them:** `DIM_PRODUCT`, `DIM_EMPLOYEE`, and the marts. They refresh on their own 1-hour lag, so they fill by themselves, but a manual full build must refresh them explicitly or they stay empty. `DIM_PRODUCT` also feeds nothing, so `SILVER.INT_CONTRACTS` (its only upstream that no other table reads) stays empty until `DIM_PRODUCT` refreshes.
+- **Geography on every table.** Each SILVER and GOLD table carries `BRANCH_ID` and `COUNTRY_CODE` so the tag-based row access policies resolve (section 6.4). `DIM_PRODUCT` is the one exception, since a product has no geography; validation check 8 exempts it.
+- **Dimensions are type-1.** The generator truncates and reloads rather than updating rows, so there is no change history to build versions from. SCD2 would be possible with a custom-incrementalization dynamic table (`REFRESH USING (MERGE INTO SELF ...)`) once the source produces changes.
+- **Refresh identity.** Dynamic tables refresh as their owner, `FR_DATA_ENGINEER`, which holds `RL_DB_DDM_FULL_AR`. SILVER and GOLD therefore store unmasked values, and the propagated PII tags mask them at query time.
+- **Currency.** SILVER keeps both the local amount and the USD amount; GOLD is USD only, because totals across countries are meaningless in mixed currencies. `INT_LOAN_PAYMENTS` derives its USD amounts here, since `LND_LOAN_PAYMENTS` carries no currency column of its own.
+- **Reconciliation.** The rules in section 4.3 are verified by `VALIDATE_ACME()` on RAW; the verification queries at the end of each script compare SILVER and GOLD counts and USD totals back to BRONZE.
 
 ### 5.3 Snowpark
 
 - `GOVERNANCE.UTILS.GEN_ACME_DATA` (generator, Python handler).
-- `GOLD.FEAT_CUSTOMER_FEATURES` (feature table, built in dbt SQL).
+- `GOLD.FEAT_CUSTOMER_FEATURES` (feature table, built as a dynamic table in `sql/05_gold_dynamic_tables.sql`).
 - `ML.CHURN_MODEL` (registered in the model registry, trained by a Snowpark ML notebook).
 - `GOVERNANCE.UTILS.SCORE_CUSTOMERS(P_AS_OF DATE)` (procedure that writes `GOLD.MART_CUSTOMER_SCORES`).
 - UDF `GOVERNANCE.UTILS.MASK_ACCOUNT_NUMBER(VARCHAR)` used in tests of masking behavior.
@@ -206,7 +215,7 @@ Row counts are targets. "RAW" holds the original shape, and "BRONZE" adds the st
 | Role | Type | Granted to |
 |---|---|---|
 | `FR_BANK_ADMIN` | Functional | Administrator |
-| `FR_DATA_ENGINEER` | Functional | Data engineers, `SVC_DBT_DEPLOY`, `SVC_ETL_STREAMS`, `SVC_SYNTHETIC_GEN` |
+| `FR_DATA_ENGINEER` | Functional | Data engineers, `SVC_ETL_STREAMS`, `SVC_SYNTHETIC_GEN`; owns the dynamic tables |
 | `FR_RISK_COMPLIANCE` | Functional | Risk officers |
 | `FR_CFO_FINANCE` | Functional | CFO, controllers |
 | `FR_BRANCH_MANAGER` | Functional | Branch managers |
@@ -241,7 +250,7 @@ PII full and partial roles are granted per category as well, using `RL_PII_<CATE
   - `IDENTIFIER` → full value for `RL_PII_IDENTIFIER_FULL_AR`; last 4 characters for `RL_PII_IDENTIFIER_PART_AR`; otherwise fully masked.
   - `QUASI_ID` → full value for the full role; initial and masked email for the partial role.
   - `SENSITIVE` → full value for the full role; year only for dates of birth on the partial role.
-- Tag propagation: table-level `SENSITIVITY_LEVEL = 'RESTRICTED'` is applied before dbt runs so it propagates to BRONZE, SILVER and GOLD during the CTAS.
+- Tag propagation: table-level `SENSITIVITY_LEVEL = 'RESTRICTED'` is applied in `01_raw_ddl.sql`, before any downstream table is built, so it propagates to BRONZE, SILVER and GOLD with the data movement.
 
 ### 6.3 Projection policy - tag-based
 
@@ -325,7 +334,8 @@ RLS uses [tag-based row access policies](https://docs.snowflake.com/en/user-guid
 
 **Policy logic**
 
-- Sessions with `RL_DB_DDM_FULL_AR` or `RL_DB_RW_AR` (risk and compliance, data engineering) see all rows.
+- Sessions with `RL_PII_GEO_FULL_AR` see all rows. That database role exists for this purpose: row scope is a separate concern from column masking, so the policies do not test `RL_DB_DDM_FULL_AR` (which governs PII visibility) or `RL_DB_RW_AR` (write access). Testing the masking role here would mean granting unmasked PII silently also lifts the row filter. It is granted to `FR_RISK_COMPLIANCE` and `FR_DATA_ENGINEER`.
+- Roles that hold neither `FR_BRANCH_MANAGER` nor `FR_COUNTRY_DIRECTOR` are unfiltered through the `NOT IS_ROLE_IN_SESSION(...)` clause, which is also what lets the dynamic table refreshes read every row.
 - `FR_BRANCH_MANAGER` sees only the rows whose `BRANCH_ID` is mapped to the current user in `RLS_BRANCH_ACCESS`. A branch manager with no mapping sees no rows.
 - `FR_COUNTRY_DIRECTOR` sees only the rows whose `COUNTRY_CODE` is mapped to the current user in `RLS_COUNTRY_ACCESS`. A director with no mapping sees no rows.
 - Other functional roles (CFO, sales, marketing, data science, app consumer) are not row-restricted; they are limited by masking, projection, aggregation and join policies instead.
@@ -337,8 +347,7 @@ CREATE TAG IF NOT EXISTS GOVERNANCE.TAGS.RLS_COUNTRY_SCOPE;
 
 CREATE OR REPLACE ROW ACCESS POLICY GOVERNANCE.POLICIES.RAP_BRANCH
 AS (BRANCH_ID NUMBER) RETURNS BOOLEAN ->
-    IS_DATABASE_ROLE_IN_SESSION('PROD_ACME.RL_DB_DDM_FULL_AR')
-    OR IS_DATABASE_ROLE_IN_SESSION('PROD_ACME.RL_DB_RW_AR')
+    IS_DATABASE_ROLE_IN_SESSION('RL_PII_GEO_FULL_AR')
     OR NOT IS_ROLE_IN_SESSION('FR_BRANCH_MANAGER')
     OR EXISTS (
         SELECT 1 FROM GOVERNANCE.POLICIES.RLS_BRANCH_ACCESS m
@@ -348,8 +357,7 @@ AS (BRANCH_ID NUMBER) RETURNS BOOLEAN ->
 
 CREATE OR REPLACE ROW ACCESS POLICY GOVERNANCE.POLICIES.RAP_COUNTRY
 AS (COUNTRY_CODE VARCHAR) RETURNS BOOLEAN ->
-    IS_DATABASE_ROLE_IN_SESSION('PROD_ACME.RL_DB_DDM_FULL_AR')
-    OR IS_DATABASE_ROLE_IN_SESSION('PROD_ACME.RL_DB_RW_AR')
+    IS_DATABASE_ROLE_IN_SESSION('RL_PII_GEO_FULL_AR')
     OR NOT IS_ROLE_IN_SESSION('FR_COUNTRY_DIRECTOR')
     OR EXISTS (
         SELECT 1 FROM GOVERNANCE.POLICIES.RLS_COUNTRY_ACCESS m
@@ -374,7 +382,7 @@ ALTER SCHEMA PROD_ACME.GOLD   SET TAG GOVERNANCE.TAGS.RLS_BRANCH_SCOPE = 'branch
                                        GOVERNANCE.TAGS.RLS_COUNTRY_SCOPE = 'country';
 ```
 
-**Why tag the schemas.** Tags set on a schema are inherited by tables and views created later, including those rebuilt by `dbt build --full-refresh`. This removes the timing problem of tagging tables before dbt runs. RAW and BRONZE are not tagged because only data engineering and risk roles can read them.
+**Why tag the schemas.** Tags set on a schema are inherited by tables and views created later, including dynamic tables recreated with `CREATE OR REPLACE`. This removes the timing problem of tagging tables before dbt runs. RAW and BRONZE are not tagged because only data engineering and risk roles can read them.
 
 **Privileges.** `FR_BANK_ADMIN` holds `APPLY ROW ACCESS POLICY` and `APPLY TAG` on the account, and owns the tags and policies. Setting a policy on a tag, or tagging a schema, needs `APPLY ROW ACCESS POLICY`; tagging a table needs `APPLY TAG` or `APPLY` on the tag.
 
@@ -522,8 +530,8 @@ Every table can carry policies of different types at once, and query results ref
 |---|---|---|
 | Synthetic generation | `CALL GOVERNANCE.UTILS.GEN_ACME_DATA(...)` | Manual, once |
 | RAW to BRONZE | Task graph with streams | Every 30 minutes (demo) |
-| dbt build | `EXECUTE DBT PROJECT` in a task | Daily 06:00 UTC |
-| KPI dynamic tables | Target lag 1 hour | Continuous |
+| SILVER dynamic tables | `TARGET_LAG = DOWNSTREAM`, driven by GOLD | On demand |
+| GOLD dynamic tables | `TARGET_LAG = '1 hour'` | Continuous |
 | Churn scoring | Task calls `SCORE_CUSTOMERS` | Weekly |
 | Validation | Task calls `VALIDATE_ACME()` and writes results | Daily |
 
@@ -534,17 +542,23 @@ Every table can carry policies of different types at once, and query results ref
 2. `01_raw_ddl.sql` - the 30 RAW tables, PII and projection column tags, table sensitivity tags.
 3. `02_generate_data.sql` - creates `GEN_ACME_DATA` and `VALIDATE_ACME`, runs a 2% test, then the full load.
 4. `03_bronze_streams_tasks.sql` - streams and tasks RAW to BRONZE.
-5. `04_dbt_project/` - deploy and run dbt for SILVER and GOLD.
-6. `05_gold_dynamic_tables.sql` - dynamic tables.
-7. `06_rls_and_policies.sql` - row access policy and bindings.
+5. `04_silver_dynamic_tables.sql` - SILVER dynamic tables (`DOWNSTREAM`).
+6. `05_gold_dynamic_tables.sql` - GOLD dimensions, facts, marts and the feature table (`1 hour`).
+7. `06_rls_and_policies.sql` - RLS tags, mapping tables, row access policies, the aggregation and join tag bindings, and `VALIDATE_ACME_GOVERNANCE()`.
 8. `07_semantic_view_and_agent.sql` - semantic view, Cortex Search service and agent.
 9. `08_ml_churn.ipynb` - training and scoring.
 10. Consumers: `dashboards/`, `html_report/`, `streamlit/`, `sar/`.
 
 ## 11. Open items
 
-- Whether the dbt project lives in this repository or is created in a separate workspace.
-- Final row counts are targets; they will be confirmed after the first generation run and recorded in `GOVERNANCE.LOGS.GENERATOR_RUNS`. Loan payments depend on how many installments are due by the end date, so they may land below 1,000,000.
-- Validation checks 8 to 12 (RLS, projection, aggregation and join coverage) report PENDING until SILVER and GOLD exist.
+- SILVER and GOLD use dynamic tables rather than dbt (decided 2026-11-30): fewer moving parts, no deploy step, and automatic incremental maintenance of the million-row facts. A dbt version of the same layers would be a separate demo.
+- Dimensions are type-1 until the generator produces changes to the source rows; SCD2 would need a custom-incrementalization dynamic table.
+- Validation check 8 must exempt `DIM_PRODUCT`, which has no geography column and is therefore not covered by the row access policies.
+- Row counts as deployed on 2026-12-01 (seed 42, 2021-01-01 to 2026-11-25): RAW and BRONZE 7,218,203 rows over 30 tables each, SILVER 19 dynamic tables, GOLD 20.
+  - At 1,000,000 each: `FCT_TRANSACTIONS`, `FCT_CARD_TRANSACTIONS`, `FCT_GL_ENTRIES`, `FCT_CAMPAIGN_EVENTS`.
+  - `FCT_FX_CONVERSIONS` 200,000; `INT_ACCOUNTS` 180,000; `INT_CARDS` 120,000; `FCT_LOAN_PAYMENTS` 569,405; `INT_KYC_REVIEWS` and `DIM_CUSTOMER` 100,000; `INT_CONTRACTS` 70,000; `INT_SUPPORT_TICKETS` and `INT_LOANS` 60,000; `FCT_OPPORTUNITIES` 40,000; `INT_COMPLAINTS` 9,000; `FCT_AML_ALERTS` 8,000; `DIM_EMPLOYEE` 2,000; `DIM_BRANCH` 150; `DIM_PRODUCT` 45.
+  - Marts: `MART_DAILY_KPIS` 275,887; `MART_MARKETING_ROI` 44,419; `MART_FINANCE_PL` 39,862; `MART_SALES_PIPELINE` 25,197; `MART_RISK_COMPLIANCE` 10,518; `MART_BRANCH_PERFORMANCE` 150. `FEAT_CUSTOMER_FEATURES` 100,000.
+  - Two deviations from the targets in section 3, both expected: `FCT_LOAN_PAYMENTS` is 569,405 rather than 1,000,000 because payments exist only for installments due before the end date, and `INT_CONSENT` is 249,923 rather than 250,000 because it keeps one current row per customer and channel.
+- Validation checks 8 to 12 are implemented by `VALIDATE_ACME_GOVERNANCE()` in step 7; `VALIDATE_ACME()` still reports them as PENDING by design.
 - Steps 0 to 4 were executed successfully on 2026-11-30: platform, governance, RAW DDL, the full data load, and the BRONZE layer with its streams and task graph. `VALIDATE_ACME()` returns 0 violations for checks 1 to 7, and row counts match the targets.
 - Fixes found during that first run, already applied to the scripts: `ROWS` is reserved and cannot be a column alias; `COMMENT` must precede `EXECUTE AS` in `CREATE PROCEDURE`; `TIMESTAMP_NTZ '...'` is not valid typed-literal syntax (cast with `::TIMESTAMP_NTZ` instead); the campaign-events step was rewritten to use an equi-join on (channel, campaign rank) instead of a `BETWEEN` range join, which cut the 2% test from 16 minutes to 2.

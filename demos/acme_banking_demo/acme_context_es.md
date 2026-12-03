@@ -101,7 +101,6 @@ Cada persona se asigna a un rol funcional de Snowflake (ver sección 4). Las per
 
 | Usuario de servicio | Propósito | Autenticación | Rol |
 |---|---|---|---|
-| `SVC_DBT_DEPLOY` | Despliega y ejecuta el proyecto dbt | Par de claves | `FR_DATA_ENGINEER` |
 | `SVC_ETL_STREAMS` | Ejecuta las tareas RAW → BRONZE | Par de claves | `FR_DATA_ENGINEER` |
 | `SVC_SYNTHETIC_GEN` | Ejecuta el generador de datos sintéticos | Par de claves | `FR_DATA_ENGINEER` (solo generación) |
 | `SVC_SAR_APP` | Identidad de ejecución de la app SAR | Gestionada por Snowflake | `FR_APP_CONSUMER` |
@@ -173,7 +172,8 @@ El generador garantiza estas invariantes y los scripts de validación las compru
 | `RL_DB_DDM_FULL_AR` | Ve el PII sin enmascarar en la base de datos |
 | `RL_DB_PART_AR` | Ve el PII parcialmente enmascarado en la base de datos |
 | `RL_DB_RO_AR` / `RL_DB_RW_AR` | Solo lectura / lectura-escritura en la base de datos (del aprovisionamiento estándar) |
-| `RL_PII_*_FULL_AR` / `RL_PII_*_PART_AR` | Acceso a PII por categoría (identificador, cuasi-identificador, sensible, geográfico) |
+| `RL_PII_*_FULL_AR` / `RL_PII_*_PART_AR` | Acceso a PII por categoría (identificador, cuasi-identificador, sensible) |
+| `RL_PII_GEO_FULL_AR` | Evita los filtros de fila por sucursal y país; las políticas de acceso a filas evalúan este rol, no los de enmascaramiento |
 | `RL_SC_RAW_STREAM_RO_AR` / `RL_SC_BRONZE_STREAM_RO_AR` | Leer los streams de un esquema (pipeline) |
 | `RL_SC_BRONZE_TASK_AR` | Crear y ser dueño de las tasks en BRONZE |
 

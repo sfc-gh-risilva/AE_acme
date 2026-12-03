@@ -16,10 +16,18 @@
 
   Notes
   - RAW is append-only, so the streams use APPEND_ONLY = TRUE: they carry
-    inserts only, never a delete or update record.
-  - PII and projection tags propagate from RAW to BRONZE with the data
-    movement of INSERT ... SELECT (PROPAGATE on the tags in
-    00_governance_setup.sql), so no column is tagged again here.
+    inserts only, never a delete or update record. Reading a stream inside
+    the task still advances its offset when the INSERT commits, even though
+    the column values come from the base table.
+  - PII and projection tags reach BRONZE because each INSERT selects its
+    column values FROM the RAW table, joining the append-only stream on the
+    primary key only to pick the new rows. Tag propagation is column-lineage
+    based and a stream is not one of the object types it supports (columns,
+    tables, dynamic tables, external and Iceberg tables, temp/transient
+    tables, views), so selecting straight from the stream would silently
+    leave BRONZE untagged and nothing downstream of RAW would be masked.
+    Reading the values from the table keeps the lineage intact while the
+    stream still provides the offset, so the load stays incremental.
   - The USD columns look the rate up in RAW.REF_FX_RATES, not
     BRONZE.REF_FX_RATES, so a domain task never depends on the REF task
     having loaded its rates first. Balances carry no date of their own, so
@@ -615,7 +623,8 @@ BEGIN
                    s.CURRENCY,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_REF_GEO_ZONES s;
+            FROM PROD_ACME.RAW.REF_GEO_ZONES s
+            JOIN PROD_ACME.RAW.ST_REF_GEO_ZONES st ON st.ZONE_ID = s.ZONE_ID;
         INSERT INTO PROD_ACME.BRONZE.REF_BRANCHES (BRANCH_ID, BRANCH_NAME, ZONE_ID, COUNTRY_CODE, OPENED_DATE, STATUS, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.BRANCH_ID,
                    s.BRANCH_NAME,
@@ -625,7 +634,8 @@ BEGIN
                    s.STATUS,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_REF_BRANCHES s;
+            FROM PROD_ACME.RAW.REF_BRANCHES s
+            JOIN PROD_ACME.RAW.ST_REF_BRANCHES st ON st.BRANCH_ID = s.BRANCH_ID;
         INSERT INTO PROD_ACME.BRONZE.REF_EMPLOYEES (EMPLOYEE_ID, BRANCH_ID, MANAGER_ID, FIRST_NAME, LAST_NAME, EMAIL, ROLE_TITLE, DEPARTMENT, HIRE_DATE, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.EMPLOYEE_ID,
                    s.BRANCH_ID,
@@ -638,7 +648,8 @@ BEGIN
                    s.HIRE_DATE,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_REF_EMPLOYEES s;
+            FROM PROD_ACME.RAW.REF_EMPLOYEES s
+            JOIN PROD_ACME.RAW.ST_REF_EMPLOYEES st ON st.EMPLOYEE_ID = s.EMPLOYEE_ID;
         INSERT INTO PROD_ACME.BRONZE.REF_PRODUCTS (PRODUCT_ID, FAMILY, CATEGORY, PRODUCT_NAME, TARGET_CURRENCY, BASE_SPREAD_BPS, ACTIVE_FLAG, LAUNCH_DATE, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.PRODUCT_ID,
                    s.FAMILY,
@@ -650,14 +661,16 @@ BEGIN
                    s.LAUNCH_DATE,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_REF_PRODUCTS s;
+            FROM PROD_ACME.RAW.REF_PRODUCTS s
+            JOIN PROD_ACME.RAW.ST_REF_PRODUCTS st ON st.PRODUCT_ID = s.PRODUCT_ID;
         INSERT INTO PROD_ACME.BRONZE.REF_FX_RATES (CURRENCY, RATE_DATE, RATE_VS_USD, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.CURRENCY,
                    s.RATE_DATE,
                    s.RATE_VS_USD,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_REF_FX_RATES s;
+            FROM PROD_ACME.RAW.REF_FX_RATES s
+            JOIN PROD_ACME.RAW.ST_REF_FX_RATES st ON st.CURRENCY = s.CURRENCY AND st.RATE_DATE = s.RATE_DATE;
     EXCEPTION
         WHEN OTHER THEN
             INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
@@ -697,7 +710,8 @@ BEGIN
                    s.ZONE_ID,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_CUS_CUSTOMERS s;
+            FROM PROD_ACME.RAW.CUS_CUSTOMERS s
+            JOIN PROD_ACME.RAW.ST_CUS_CUSTOMERS st ON st.CUSTOMER_ID = s.CUSTOMER_ID;
         INSERT INTO PROD_ACME.BRONZE.CUS_CUSTOMER_ADDRESSES (ADDRESS_ID, CUSTOMER_ID, ADDRESS_TYPE, IS_PRIMARY, STREET_ADDRESS, POSTAL_CODE, CITY, COUNTRY_CODE, ZONE_ID, VALID_FROM, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.ADDRESS_ID,
                    s.CUSTOMER_ID,
@@ -711,7 +725,8 @@ BEGIN
                    s.VALID_FROM,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_CUS_CUSTOMER_ADDRESSES s;
+            FROM PROD_ACME.RAW.CUS_CUSTOMER_ADDRESSES s
+            JOIN PROD_ACME.RAW.ST_CUS_CUSTOMER_ADDRESSES st ON st.ADDRESS_ID = s.ADDRESS_ID;
         INSERT INTO PROD_ACME.BRONZE.CUS_CONSENT (CONSENT_ID, CUSTOMER_ID, CHANNEL, STATUS, VALID_FROM, VALID_TO, LEGAL_REGIME, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.CONSENT_ID,
                    s.CUSTOMER_ID,
@@ -722,7 +737,8 @@ BEGIN
                    s.LEGAL_REGIME,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_CUS_CONSENT s;
+            FROM PROD_ACME.RAW.CUS_CONSENT s
+            JOIN PROD_ACME.RAW.ST_CUS_CONSENT st ON st.CONSENT_ID = s.CONSENT_ID;
     EXCEPTION
         WHEN OTHER THEN
             INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
@@ -762,7 +778,8 @@ BEGIN
                    ROUND(s.CURRENT_BALANCE / IFF(s.CURRENCY = 'USD', 1, r1.RATE_VS_USD), 2),
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_FIN_ACCOUNTS s
+            FROM PROD_ACME.RAW.FIN_ACCOUNTS s
+            JOIN PROD_ACME.RAW.ST_FIN_ACCOUNTS st ON st.ACCOUNT_ID = s.ACCOUNT_ID
             LEFT JOIN latest_rate r1 ON r1.CURRENCY = s.CURRENCY;
         INSERT INTO PROD_ACME.BRONZE.FIN_TRANSACTIONS (TRANSACTION_ID, ACCOUNT_ID, TRANSACTION_TS, AMOUNT, CURRENCY, CHANNEL, CATEGORY, DESCRIPTION, FX_CONVERSION_ID, AMOUNT_USD, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.TRANSACTION_ID,
@@ -777,7 +794,8 @@ BEGIN
                    ROUND(s.AMOUNT / IFF(s.CURRENCY = 'USD', 1, r1.RATE_VS_USD), 2),
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_FIN_TRANSACTIONS s
+            FROM PROD_ACME.RAW.FIN_TRANSACTIONS s
+            JOIN PROD_ACME.RAW.ST_FIN_TRANSACTIONS st ON st.TRANSACTION_ID = s.TRANSACTION_ID
             LEFT JOIN PROD_ACME.RAW.REF_FX_RATES r1
                    ON r1.CURRENCY = s.CURRENCY AND r1.RATE_DATE = s.TRANSACTION_TS::DATE;
         INSERT INTO PROD_ACME.BRONZE.FIN_GL_ENTRIES (GL_ENTRY_ID, ENTRY_DATE, ACCOUNT_CODE, COUNTRY_CODE, TRANSACTION_ID, AMOUNT, CURRENCY, ENTRY_SIDE, AMOUNT_USD, _LOADED_AT, _SOURCE_BATCH)
@@ -792,7 +810,8 @@ BEGIN
                    ROUND(s.AMOUNT / IFF(s.CURRENCY = 'USD', 1, r1.RATE_VS_USD), 2),
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_FIN_GL_ENTRIES s
+            FROM PROD_ACME.RAW.FIN_GL_ENTRIES s
+            JOIN PROD_ACME.RAW.ST_FIN_GL_ENTRIES st ON st.GL_ENTRY_ID = s.GL_ENTRY_ID
             LEFT JOIN PROD_ACME.RAW.REF_FX_RATES r1
                    ON r1.CURRENCY = s.CURRENCY AND r1.RATE_DATE = s.ENTRY_DATE;
         INSERT INTO PROD_ACME.BRONZE.FIN_FX_CONVERSIONS (CONVERSION_ID, CUSTOMER_ID, FROM_ACCOUNT_ID, TO_ACCOUNT_ID, PRODUCT_ID, FROM_CURRENCY, TO_CURRENCY, FROM_AMOUNT, TO_AMOUNT, RATE_APPLIED, SPREAD_BPS, CONVERSION_TS, CHANNEL, FROM_AMOUNT_USD, TO_AMOUNT_USD, _LOADED_AT, _SOURCE_BATCH)
@@ -813,7 +832,8 @@ BEGIN
                    ROUND(s.TO_AMOUNT / IFF(s.TO_CURRENCY = 'USD', 1, r2.RATE_VS_USD), 2),
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_FIN_FX_CONVERSIONS s
+            FROM PROD_ACME.RAW.FIN_FX_CONVERSIONS s
+            JOIN PROD_ACME.RAW.ST_FIN_FX_CONVERSIONS st ON st.CONVERSION_ID = s.CONVERSION_ID
             LEFT JOIN PROD_ACME.RAW.REF_FX_RATES r1
                    ON r1.CURRENCY = s.FROM_CURRENCY AND r1.RATE_DATE = s.CONVERSION_TS::DATE
             LEFT JOIN PROD_ACME.RAW.REF_FX_RATES r2
@@ -825,7 +845,8 @@ BEGIN
                    s.OPEX_BUDGET_USD,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_FIN_BUDGETS s;
+            FROM PROD_ACME.RAW.FIN_BUDGETS s
+            JOIN PROD_ACME.RAW.ST_FIN_BUDGETS st ON st.BRANCH_ID = s.BRANCH_ID AND st.PERIOD = s.PERIOD;
     EXCEPTION
         WHEN OTHER THEN
             INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
@@ -862,7 +883,8 @@ BEGIN
                    ROUND(s.OUTSTANDING / IFF(s.CURRENCY = 'USD', 1, r1.RATE_VS_USD), 2),
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_LND_LOANS s
+            FROM PROD_ACME.RAW.LND_LOANS s
+            JOIN PROD_ACME.RAW.ST_LND_LOANS st ON st.LOAN_ID = s.LOAN_ID
             LEFT JOIN PROD_ACME.RAW.REF_FX_RATES r1
                    ON r1.CURRENCY = s.CURRENCY AND r1.RATE_DATE = s.ORIGINATION_DATE;
         INSERT INTO PROD_ACME.BRONZE.LND_LOAN_SCHEDULE (LOAN_ID, INSTALLMENT_NO, DUE_DATE, PRINCIPAL_DUE, INTEREST_DUE, _LOADED_AT, _SOURCE_BATCH)
@@ -873,7 +895,8 @@ BEGIN
                    s.INTEREST_DUE,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_LND_LOAN_SCHEDULE s;
+            FROM PROD_ACME.RAW.LND_LOAN_SCHEDULE s
+            JOIN PROD_ACME.RAW.ST_LND_LOAN_SCHEDULE st ON st.LOAN_ID = s.LOAN_ID AND st.INSTALLMENT_NO = s.INSTALLMENT_NO;
         INSERT INTO PROD_ACME.BRONZE.LND_LOAN_PAYMENTS (PAYMENT_ID, LOAN_ID, INSTALLMENT_NO, PAYMENT_DATE, PRINCIPAL_PAID, INTEREST_PAID, STATUS, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.PAYMENT_ID,
                    s.LOAN_ID,
@@ -884,7 +907,8 @@ BEGIN
                    s.STATUS,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_LND_LOAN_PAYMENTS s;
+            FROM PROD_ACME.RAW.LND_LOAN_PAYMENTS s
+            JOIN PROD_ACME.RAW.ST_LND_LOAN_PAYMENTS st ON st.PAYMENT_ID = s.PAYMENT_ID;
         INSERT INTO PROD_ACME.BRONZE.LND_CREDIT_SCORES (SCORE_ID, CUSTOMER_ID, SCORE, BUREAU_DATE, BAND, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.SCORE_ID,
                    s.CUSTOMER_ID,
@@ -893,7 +917,8 @@ BEGIN
                    s.BAND,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_LND_CREDIT_SCORES s;
+            FROM PROD_ACME.RAW.LND_CREDIT_SCORES s
+            JOIN PROD_ACME.RAW.ST_LND_CREDIT_SCORES st ON st.SCORE_ID = s.SCORE_ID;
     EXCEPTION
         WHEN OTHER THEN
             INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
@@ -927,7 +952,8 @@ BEGIN
                    s.CREDIT_LIMIT,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_CRD_CARDS s;
+            FROM PROD_ACME.RAW.CRD_CARDS s
+            JOIN PROD_ACME.RAW.ST_CRD_CARDS st ON st.CARD_ID = s.CARD_ID;
         INSERT INTO PROD_ACME.BRONZE.CRD_CARD_TRANSACTIONS (CARD_TXN_ID, CARD_ID, TXN_TS, MERCHANT_NAME, MCC, AMOUNT, CURRENCY, STATUS, AMOUNT_USD, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.CARD_TXN_ID,
                    s.CARD_ID,
@@ -940,7 +966,8 @@ BEGIN
                    ROUND(s.AMOUNT / IFF(s.CURRENCY = 'USD', 1, r1.RATE_VS_USD), 2),
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_CRD_CARD_TRANSACTIONS s
+            FROM PROD_ACME.RAW.CRD_CARD_TRANSACTIONS s
+            JOIN PROD_ACME.RAW.ST_CRD_CARD_TRANSACTIONS st ON st.CARD_TXN_ID = s.CARD_TXN_ID
             LEFT JOIN PROD_ACME.RAW.REF_FX_RATES r1
                    ON r1.CURRENCY = s.CURRENCY AND r1.RATE_DATE = s.TXN_TS::DATE;
         INSERT INTO PROD_ACME.BRONZE.CRD_DISPUTES (DISPUTE_ID, CARD_TXN_ID, OPENED_DATE, REASON, STATUS, RESOLUTION_DAYS, _LOADED_AT, _SOURCE_BATCH)
@@ -952,7 +979,8 @@ BEGIN
                    s.RESOLUTION_DAYS,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_CRD_DISPUTES s;
+            FROM PROD_ACME.RAW.CRD_DISPUTES s
+            JOIN PROD_ACME.RAW.ST_CRD_DISPUTES st ON st.DISPUTE_ID = s.DISPUTE_ID;
     EXCEPTION
         WHEN OTHER THEN
             INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
@@ -986,7 +1014,8 @@ BEGIN
                    s.CREATED_DATE,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_SLS_LEADS s;
+            FROM PROD_ACME.RAW.SLS_LEADS s
+            JOIN PROD_ACME.RAW.ST_SLS_LEADS st ON st.LEAD_ID = s.LEAD_ID;
         INSERT INTO PROD_ACME.BRONZE.SLS_OPPORTUNITIES (OPPORTUNITY_ID, LEAD_ID, PRODUCT_ID, STAGE, AMOUNT_USD, PROBABILITY, CREATED_DATE, CLOSE_DATE, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.OPPORTUNITY_ID,
                    s.LEAD_ID,
@@ -998,7 +1027,8 @@ BEGIN
                    s.CLOSE_DATE,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_SLS_OPPORTUNITIES s;
+            FROM PROD_ACME.RAW.SLS_OPPORTUNITIES s
+            JOIN PROD_ACME.RAW.ST_SLS_OPPORTUNITIES st ON st.OPPORTUNITY_ID = s.OPPORTUNITY_ID;
         INSERT INTO PROD_ACME.BRONZE.SLS_PRODUCT_CONTRACTS (CONTRACT_ID, OPPORTUNITY_ID, CUSTOMER_ID, PRODUCT_ID, SIGNED_AMOUNT_USD, SIGNED_DATE, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.CONTRACT_ID,
                    s.OPPORTUNITY_ID,
@@ -1008,14 +1038,16 @@ BEGIN
                    s.SIGNED_DATE,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_SLS_PRODUCT_CONTRACTS s;
+            FROM PROD_ACME.RAW.SLS_PRODUCT_CONTRACTS s
+            JOIN PROD_ACME.RAW.ST_SLS_PRODUCT_CONTRACTS st ON st.CONTRACT_ID = s.CONTRACT_ID;
         INSERT INTO PROD_ACME.BRONZE.SLS_SALES_TARGETS (EMPLOYEE_ID, PERIOD, TARGET_AMOUNT_USD, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.EMPLOYEE_ID,
                    s.PERIOD,
                    s.TARGET_AMOUNT_USD,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_SLS_SALES_TARGETS s;
+            FROM PROD_ACME.RAW.SLS_SALES_TARGETS s
+            JOIN PROD_ACME.RAW.ST_SLS_SALES_TARGETS st ON st.EMPLOYEE_ID = s.EMPLOYEE_ID AND st.PERIOD = s.PERIOD;
     EXCEPTION
         WHEN OTHER THEN
             INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
@@ -1043,7 +1075,8 @@ BEGIN
                    s.END_DATE,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_MKT_CAMPAIGNS s;
+            FROM PROD_ACME.RAW.MKT_CAMPAIGNS s
+            JOIN PROD_ACME.RAW.ST_MKT_CAMPAIGNS st ON st.CAMPAIGN_ID = s.CAMPAIGN_ID;
         INSERT INTO PROD_ACME.BRONZE.MKT_CAMPAIGN_EVENTS (EVENT_ID, CAMPAIGN_ID, CUSTOMER_ID, EVENT_TYPE, EVENT_TS, CHANNEL, REVENUE_USD, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.EVENT_ID,
                    s.CAMPAIGN_ID,
@@ -1054,7 +1087,8 @@ BEGIN
                    s.REVENUE_USD,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_MKT_CAMPAIGN_EVENTS s;
+            FROM PROD_ACME.RAW.MKT_CAMPAIGN_EVENTS s
+            JOIN PROD_ACME.RAW.ST_MKT_CAMPAIGN_EVENTS st ON st.EVENT_ID = s.EVENT_ID;
     EXCEPTION
         WHEN OTHER THEN
             INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
@@ -1083,7 +1117,8 @@ BEGIN
                    s.OUTCOME,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_RSK_KYC_REVIEWS s;
+            FROM PROD_ACME.RAW.RSK_KYC_REVIEWS s
+            JOIN PROD_ACME.RAW.ST_RSK_KYC_REVIEWS st ON st.KYC_ID = s.KYC_ID;
         INSERT INTO PROD_ACME.BRONZE.RSK_AML_ALERTS (ALERT_ID, CUSTOMER_ID, TRANSACTION_ID, RULE_CODE, SCORE, STATUS, CREATED_DATE, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.ALERT_ID,
                    s.CUSTOMER_ID,
@@ -1094,7 +1129,8 @@ BEGIN
                    s.CREATED_DATE,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_RSK_AML_ALERTS s;
+            FROM PROD_ACME.RAW.RSK_AML_ALERTS s
+            JOIN PROD_ACME.RAW.ST_RSK_AML_ALERTS st ON st.ALERT_ID = s.ALERT_ID;
         INSERT INTO PROD_ACME.BRONZE.RSK_COMPLAINTS (COMPLAINT_ID, CUSTOMER_ID, BRANCH_ID, CATEGORY, DESCRIPTION, OPENED_DATE, STATUS, RESOLUTION_DAYS, _LOADED_AT, _SOURCE_BATCH)
             SELECT s.COMPLAINT_ID,
                    s.CUSTOMER_ID,
@@ -1106,7 +1142,8 @@ BEGIN
                    s.RESOLUTION_DAYS,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_RSK_COMPLAINTS s;
+            FROM PROD_ACME.RAW.RSK_COMPLAINTS s
+            JOIN PROD_ACME.RAW.ST_RSK_COMPLAINTS st ON st.COMPLAINT_ID = s.COMPLAINT_ID;
     EXCEPTION
         WHEN OTHER THEN
             INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
@@ -1135,7 +1172,8 @@ BEGIN
                    s.SLA_MET,
                    CURRENT_TIMESTAMP(),
                    :v_batch
-            FROM PROD_ACME.RAW.ST_SUP_SUPPORT_TICKETS s;
+            FROM PROD_ACME.RAW.SUP_SUPPORT_TICKETS s
+            JOIN PROD_ACME.RAW.ST_SUP_SUPPORT_TICKETS st ON st.TICKET_ID = s.TICKET_ID;
     EXCEPTION
         WHEN OTHER THEN
             INSERT INTO GOVERNANCE.LOGS.ETL_ERRORS (TASK_NAME, SOURCE_TABLE, ERROR_MESSAGE)
@@ -1162,7 +1200,7 @@ ALTER TASK ACME_T_BRONZE_MKT RESUME;
 ALTER TASK ACME_T_BRONZE_RSK RESUME;
 ALTER TASK ACME_T_BRONZE_SUP RESUME;
 
-ALTER TASK ACME_T_BRONZE_ROOT RESUME;
+ALTER TASK ACME_T_BRONZE_ROOT SUSPEND;
 
 
 /*-----------------------------------------------------------------------------
