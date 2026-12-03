@@ -519,10 +519,105 @@ Every table can carry policies of different types at once, and query results ref
 |---|---|---|---|
 | Executive, finance, sales, marketing, risk dashboards | AI/BI dashboards | GOLD | Role-based |
 | Quarterly board report | Self-contained HTML (html-authoring rules) | GOLD exported to JSON at build time | Shared as file; no runtime network calls |
-| Branch manager app | Streamlit in Snowflake | GOLD, RLS | `FR_BRANCH_MANAGER` |
+| Branch manager app | Streamlit in Snowflake, container runtime | GOLD, RLS | `FR_BRANCH_MANAGER` |
 | Partner and internal API | SAR app (FastAPI) with `APPLICATION SERVICE` | GOLD | `FR_APP_CONSUMER` |
 | Business Q&A | Cortex Agent | Semantic view and Cortex Search | `FR_APP_CONSUMER` |
 | Churn and default scores | Snowpark ML model and scoring procedure | FEAT tables | `FR_DATA_SCIENTIST` |
+
+### 8.1 AI/BI dashboards (`sql/dashboards/`)
+
+One file per dashboard, 8 tiles each, written as plain `SELECT`s. There is no
+DDL: a dashboard is assembled in Snowsight (**New Dashboard**, then one tile per
+query), so these files are the tile source, not a deployable object. Each file
+opens with `USE ROLE` for its audience, because the point of most tiles is what
+the governance layer does to the result for that role.
+
+| File | Audience | Role | Reads |
+|---|---|---|---|
+| `executive_kpis.sql` | Executives, board | `FR_APP_CONSUMER` | `MART_DAILY_KPIS`, `MART_BRANCH_PERFORMANCE` |
+| `finance_pl.sql` | CFO, controllers | `FR_CFO_FINANCE` | `MART_FINANCE_PL`, `MART_DAILY_KPIS`, `MART_BRANCH_PERFORMANCE` |
+| `sales_pipeline.sql` | Sales managers | `FR_SALES_MANAGER` | `MART_SALES_PIPELINE`, `DIM_EMPLOYEE` |
+| `marketing_roi.sql` | Marketing analysts | `FR_MARKETING_ANALYST` | `MART_MARKETING_ROI` |
+| `risk_compliance.sql` | Risk and compliance | `FR_RISK_COMPLIANCE` | `MART_RISK_COMPLIANCE`, `FCT_AML_ALERTS`, `DIM_CUSTOMER` |
+
+The governance demo is built into the tiles rather than bolted on:
+
+- **Row filtering.** Run any `executive_kpis.sql` tile as `FR_APP_CONSUMER`, then
+  as `FR_BRANCH_MANAGER`. The numbers shrink to the manager's mapped branches
+  because `RAP_BRANCH` filters the mart. No tile mentions a branch.
+- **Column masking.** `risk_compliance.sql` tile 7 lists named customers behind
+  open AML alerts — `FR_RISK_COMPLIANCE` holds `RL_DB_DDM_FULL_AR`, so it reads
+  them. The same tile as `FR_CFO_FINANCE` returns the same rows with masked
+  names: the policy is on the column, not on the dashboard.
+- **Quasi-identifiers.** `sales_pipeline.sql` reads `DIM_EMPLOYEE`, whose names
+  and emails carry `QUASI_ID`, so a sales manager sees attainment per officer
+  with a partially masked name and email.
+- **Join policy.** `marketing_roi.sql` works entirely off a pre-aggregated mart
+  with no `CUSTOMER_ID`. Contrast tile 8 with a bare
+  `SELECT * FROM DIM_CUSTOMER` as that role, which the join policy blocks.
+
+Three correctness notes carried in the file headers: all finance amounts use the
+`*_USD` columns because the ledger holds ten local currencies; marketing ROI is
+recomputed from revenue and budget at the level shown, since the mart splits a
+campaign budget across countries and summing ROI across rows is meaningless; and
+NPL ratio is recomputed from the USD columns so each month is weighted by its
+outstanding balance rather than averaging a ratio.
+
+### 8.2 Branch manager app (`streamlit/branch_manager/`)
+
+`PROD_ACME.GOLD.ACME_BRANCH_MANAGER`, deployed with `snow streamlit deploy`
+from `snowflake.yml`. Files: `streamlit_app.py`, `snowflake.yml`, `setup.sql`.
+
+The app contains no access-control logic. Its queries read `GOLD` with no
+predicate restricting which branches the viewer may see; `RAP_BRANCH` and
+`RAP_COUNTRY` do the filtering. The branch selector is populated from
+`DIM_BRANCH`, so a manager mapped to two branches sees two options.
+
+This requires **restricted caller's rights**, which carry three hard
+constraints:
+
+- **Container runtime only.** `runtime_name: SYSTEM$ST_CONTAINER_RUNTIME_PY3_11`
+  with `compute_pool: SYSTEM_COMPUTE_POOL_CPU`. On a warehouse runtime the app
+  runs with owner's rights, `CURRENT_USER()` in the policy resolves to the app
+  owner, and every viewer sees the owner's rows. A warehouse-runtime version of
+  this app cannot demonstrate RLS.
+- **Caller grants.** The app cannot use a viewer privilege unless an
+  administrator allows it: `GRANT CALLER USAGE` on the database, schema and
+  warehouse, and `GRANT INHERITED CALLER SELECT ON ALL DYNAMIC TABLES IN SCHEMA
+  PROD_ACME.GOLD`, all to the app owner role. Granting these needs
+  `MANAGE CALLER GRANTS ON ACCOUNT`.
+- **The viewer's default role.** A caller's rights session uses the viewer's
+  `DEFAULT_ROLE`, not the role selected in Snowsight, and secondary roles stay
+  inactive unless the app runs `USE SECONDARY ROLES`. The demo therefore uses
+  two persona users created with `DEFAULT_ROLE = FR_BRANCH_MANAGER` and
+  `DEFAULT_SECONDARY_ROLES = ()`: `ANA_BOGOTA` (both Bogotá branches) and
+  `CARLOS_MEDELLIN` (both Medellín branches).
+
+Connections are created at the top of the script, before any widget: the viewer
+token behind the caller's rights session is issued once per app session and is
+valid for two minutes. Viewer query results are **not** cached (`ttl=0`) —
+`conn.query` caches across sessions by default, which would serve one manager's
+rows to another.
+
+The "Access evidence" tab runs the same `COUNT(*)` over both connections side by
+side: owner's rights returns 150 branches, caller's rights returns the viewer's
+mapped branches.
+
+**Cold start.** The app runs as an SPCS service on a compute pool with
+`AUTO_SUSPEND_SECS = 600`. If the pool has gone idle, the first open has to
+provision a node and start the service, and while that happens Snowsight shows
+*"Unable to connect to the Snowflake backend. The SPCS service for this app may
+have been deleted."* That message is misleading: nothing has been deleted, and
+the app loads once the node is up (pool goes `IDLE` with `active_nodes = 0` to
+`ACTIVE` with `active_nodes = 1`). Confirmed on 2026-12-02. Before a live demo,
+open the app a few minutes early to warm it, or raise the window with
+`ALTER COMPUTE POOL SYSTEM_COMPUTE_POOL_CPU SET AUTO_SUSPEND_SECS = 3600` —
+noting that pool is shared and `ACCOUNTADMIN`-owned, so a dedicated pool is the
+cleaner option if other workloads use it.
+
+Verified working on 2026-12-02: query history shows the app's queries executing
+as `ANA_BOGOTA` with `FR_BRANCH_MANAGER` (caller's rights) alongside the
+platform service user with `SYSADMIN` (owner's rights) for the evidence tab.
 
 ## 9. Orchestration
 
@@ -547,7 +642,10 @@ Every table can carry policies of different types at once, and query results ref
 7. `06_rls_and_policies.sql` - RLS tags, mapping tables, row access policies, the aggregation and join tag bindings, and `VALIDATE_ACME_GOVERNANCE()`.
 8. `07_semantic_view_and_agent.sql` - semantic view, Cortex Search service and agent.
 9. `08_ml_churn.ipynb` - training and scoring.
-10. Consumers: `dashboards/`, `html_report/`, `streamlit/`, `sar/`.
+10. Consumers: `dashboards/`, `html_report/`, `streamlit/`, `sar/`. For the
+    branch manager app, run `streamlit/branch_manager/setup.sql` sections 1-4,
+    then `snow streamlit deploy --replace` from that directory, then sections
+    5-6.
 
 ## 11. Open items
 

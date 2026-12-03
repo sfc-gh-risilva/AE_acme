@@ -91,7 +91,7 @@ Cada persona se asigna a un rol funcional de Snowflake (ver sección 4). Las per
 
 ### 2.1 Historias de personas
 
-- **Ana, gerente de sucursal, Bogotá Chapinero (Colombia).** Abre la app de Streamlit cada mañana. Ve los clientes de sus cuentas y sus saldos. No ve clientes de otras sucursales, aunque las mismas tablas los contengan.
+- **Ana, gerente de sucursal, Bogotá (Colombia).** Abre la app de Streamlit cada mañana y ve sus dos sucursales de Bogotá, sus clientes y sus saldos. No ve clientes de otras sucursales, aunque las mismas tablas los contengan. Su colega Carlos abre la misma app y solo ve Medellín. Desplegados como los usuarios `ANA_BOGOTA` y `CARLOS_MEDELLIN`.
 - **Marcelo, oficial de riesgo, São Paulo (Brasil).** Revisa alertas AML de todos los países. Necesita el documento de identidad y el nombre completo para investigar, por eso su rol tiene los roles de base de datos de visibilidad completa del PII.
 - **Lucía, analista junior de atención al cliente.** Puede consultar cuántos tickets se abrieron la semana pasada por canal. No puede extraer tickets individuales ni nombres de clientes; la política de agregación bloquea las consultas a nivel de fila sobre datos de clientes.
 - **Priya, científica de datos.** Entrena un modelo de fuga de clientes sobre la tabla de features. Las claves de cliente están seudonimizadas y las columnas de PII enmascaradas.
@@ -204,7 +204,7 @@ El PAN de la tarjeta, los documentos de identidad y los números de pasaporte es
 |---|---|---|---|
 | Dashboards AI/BI | Ejecutivos, finanzas, ventas, marketing, riesgo | GOLD | Cinco dashboards: KPI ejecutivos, Finanzas y P&L, Pipeline de ventas, ROI de marketing, Riesgo y cumplimiento |
 | Informe HTML | Directorio, trimestral | GOLD (prerenderizado) | Archivo autocontenido con datos y gráficos embebidos |
-| App de Streamlit en Snowflake | Gerentes de sucursal | GOLD, con RLS aplicado | Selector de sucursal, lista de clientes, detalle de cuentas y transacciones |
+| App de Streamlit en Snowflake | Gerentes de sucursal | GOLD, con RLS aplicado | Selector de sucursal, lista de clientes, detalle de cuentas y transacciones. Se ejecuta con restricted caller's rights sobre un container runtime, de modo que la política de filas filtra según quien mira la app y no según su propietario |
 | App SAR (Snowflake App Runtime) | Desarrolladores internos, socios | GOLD vía API REST | API de simulación de elegibilidad de préstamos y recomendación de productos |
 | Agente Cortex | Usuarios de negocio | Vista semántica sobre GOLD, Cortex Search sobre FAQs y reclamos | Preguntas y respuestas en lenguaje natural con consultas verificadas |
 | Modelo ML (Snowpark ML) | Ciencia de datos, marketing | Tabla de features | Score de fuga y score de impago, registrados en el model registry |

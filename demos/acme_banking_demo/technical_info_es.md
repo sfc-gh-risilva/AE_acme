@@ -519,10 +519,114 @@ Una misma tabla puede tener políticas de distintos tipos a la vez, y el resulta
 |---|---|---|---|
 | Dashboards ejecutivo, finanzas, ventas, marketing, riesgo | Dashboards AI/BI | GOLD | Según rol |
 | Informe trimestral para el directorio | HTML autocontenido (reglas de html-authoring) | GOLD exportado a JSON en tiempo de construcción | Se comparte como archivo; sin llamadas de red en ejecución |
-| App para gerentes de sucursal | Streamlit en Snowflake | GOLD, RLS | `FR_BRANCH_MANAGER` |
+| App para gerentes de sucursal | Streamlit en Snowflake, container runtime | GOLD, RLS | `FR_BRANCH_MANAGER` |
 | API para socios e interna | App SAR (FastAPI) con `APPLICATION SERVICE` | GOLD | `FR_APP_CONSUMER` |
 | Preguntas y respuestas de negocio | Agente Cortex | Vista semántica y Cortex Search | `FR_APP_CONSUMER` |
 | Scores de fuga e impago | Modelo Snowpark ML y procedimiento de scoring | Tablas FEAT | `FR_DATA_SCIENTIST` |
+
+### 8.1 Dashboards AI/BI (`sql/dashboards/`)
+
+Un archivo por dashboard, 8 tiles cada uno, escritos como `SELECT` simples. No
+hay DDL: un dashboard se arma en Snowsight (**New Dashboard** y luego un tile
+por consulta), así que estos archivos son la fuente de los tiles, no un objeto
+desplegable. Cada archivo empieza con `USE ROLE` según su audiencia, porque lo
+interesante de la mayoría de los tiles es lo que la capa de gobierno le hace al
+resultado para ese rol.
+
+| Archivo | Audiencia | Rol | Lee |
+|---|---|---|---|
+| `executive_kpis.sql` | Ejecutivos, directorio | `FR_APP_CONSUMER` | `MART_DAILY_KPIS`, `MART_BRANCH_PERFORMANCE` |
+| `finance_pl.sql` | CFO, controllers | `FR_CFO_FINANCE` | `MART_FINANCE_PL`, `MART_DAILY_KPIS`, `MART_BRANCH_PERFORMANCE` |
+| `sales_pipeline.sql` | Gerentes comerciales | `FR_SALES_MANAGER` | `MART_SALES_PIPELINE`, `DIM_EMPLOYEE` |
+| `marketing_roi.sql` | Analistas de marketing | `FR_MARKETING_ANALYST` | `MART_MARKETING_ROI` |
+| `risk_compliance.sql` | Riesgo y cumplimiento | `FR_RISK_COMPLIANCE` | `MART_RISK_COMPLIANCE`, `FCT_AML_ALERTS`, `DIM_CUSTOMER` |
+
+La demo de gobierno está incorporada en los tiles, no añadida aparte:
+
+- **Filtrado de filas.** Ejecutar cualquier tile de `executive_kpis.sql` como
+  `FR_APP_CONSUMER` y luego como `FR_BRANCH_MANAGER`. Los números se reducen a
+  las sucursales mapeadas del gerente porque `RAP_BRANCH` filtra el mart. Ningún
+  tile menciona una sucursal.
+- **Enmascaramiento de columnas.** El tile 7 de `risk_compliance.sql` lista
+  clientes con nombre detrás de alertas AML abiertas: `FR_RISK_COMPLIANCE` tiene
+  `RL_DB_DDM_FULL_AR` y por eso los lee. El mismo tile como `FR_CFO_FINANCE`
+  devuelve las mismas filas con los nombres enmascarados: la política está en la
+  columna, no en el dashboard.
+- **Cuasi-identificadores.** `sales_pipeline.sql` lee `DIM_EMPLOYEE`, cuyos
+  nombres y correos llevan `QUASI_ID`, así que un gerente comercial ve el
+  cumplimiento por ejecutivo con nombre y correo parcialmente enmascarados.
+- **Política de join.** `marketing_roi.sql` trabaja solo sobre un mart
+  preagregado sin `CUSTOMER_ID`. Contrastar el tile 8 con un
+  `SELECT * FROM DIM_CUSTOMER` directo con ese rol, que la política de join
+  bloquea.
+
+Tres notas de corrección que van en los encabezados de los archivos: todos los
+importes de finanzas usan las columnas `*_USD` porque el libro mayor tiene diez
+monedas locales; el ROI de marketing se recalcula desde ingresos y presupuesto
+al nivel mostrado, ya que el mart reparte el presupuesto de una campaña entre
+países y sumar ROI entre filas no significa nada; y el ratio NPL se recalcula
+desde las columnas USD para que cada mes quede ponderado por su saldo
+pendiente en lugar de promediar un ratio.
+
+### 8.2 App para gerentes de sucursal (`streamlit/branch_manager/`)
+
+`PROD_ACME.GOLD.ACME_BRANCH_MANAGER`, desplegada con `snow streamlit deploy`
+a partir de `snowflake.yml`. Archivos: `streamlit_app.py`, `snowflake.yml`,
+`setup.sql`.
+
+La app no contiene lógica de control de acceso. Sus consultas leen `GOLD` sin
+ningún predicado que limite las sucursales que puede ver quien la abre; el
+filtrado lo hacen `RAP_BRANCH` y `RAP_COUNTRY`. El selector de sucursal se
+llena desde `DIM_BRANCH`, así que un gerente mapeado a dos sucursales ve dos
+opciones.
+
+Esto exige **restricted caller's rights**, con tres restricciones duras:
+
+- **Solo container runtime.** `runtime_name: SYSTEM$ST_CONTAINER_RUNTIME_PY3_11`
+  con `compute_pool: SYSTEM_COMPUTE_POOL_CPU`. En un warehouse runtime la app
+  corre con los derechos del propietario, `CURRENT_USER()` dentro de la política
+  resuelve al propietario de la app y todos ven sus filas. Una versión en
+  warehouse runtime de esta app no puede demostrar RLS.
+- **Caller grants.** La app no puede usar un privilegio de quien la abre salvo
+  que un administrador lo permita: `GRANT CALLER USAGE` sobre la base de datos,
+  el esquema y el warehouse, y `GRANT INHERITED CALLER SELECT ON ALL DYNAMIC
+  TABLES IN SCHEMA PROD_ACME.GOLD`, todo al rol propietario de la app.
+  Otorgarlos requiere `MANAGE CALLER GRANTS ON ACCOUNT`.
+- **El rol por defecto del espectador.** Una sesión de caller's rights usa el
+  `DEFAULT_ROLE` del usuario, no el rol seleccionado en Snowsight, y los roles
+  secundarios quedan inactivos salvo que la app ejecute `USE SECONDARY ROLES`.
+  Por eso la demo usa dos usuarios persona creados con
+  `DEFAULT_ROLE = FR_BRANCH_MANAGER` y `DEFAULT_SECONDARY_ROLES = ()`:
+  `ANA_BOGOTA` (las dos sucursales de Bogotá) y `CARLOS_MEDELLIN` (las dos de
+  Medellín).
+
+Las conexiones se crean al inicio del script, antes de cualquier widget: el
+token del espectador que respalda la sesión de caller's rights se emite una vez
+por sesión de la app y vale dos minutos. Los resultados de las consultas del
+espectador **no** se cachean (`ttl=0`); `conn.query` cachea entre sesiones por
+defecto, lo que entregaría las filas de un gerente a otro.
+
+La pestaña «Access evidence» ejecuta el mismo `COUNT(*)` por ambas conexiones
+en paralelo: con owner's rights devuelve 150 sucursales y con caller's rights
+solo las sucursales mapeadas al espectador.
+
+**Arranque en frío.** La app corre como un servicio SPCS sobre un compute pool
+con `AUTO_SUSPEND_SECS = 600`. Si el pool quedó inactivo, la primera apertura
+tiene que aprovisionar un nodo y arrancar el servicio, y mientras eso ocurre
+Snowsight muestra *«Unable to connect to the Snowflake backend. The SPCS service
+for this app may have been deleted.»* Ese mensaje engaña: no se borró nada y la
+app carga cuando el nodo está listo (el pool pasa de `IDLE` con
+`active_nodes = 0` a `ACTIVE` con `active_nodes = 1`). Confirmado el 2026-12-02.
+Antes de una demo en vivo, abrir la app unos minutos antes para calentarla, o
+ampliar la ventana con
+`ALTER COMPUTE POOL SYSTEM_COMPUTE_POOL_CPU SET AUTO_SUSPEND_SECS = 3600`,
+teniendo en cuenta que ese pool es compartido y de `ACCOUNTADMIN`, así que un
+pool dedicado es la opción más limpia si otras cargas lo usan.
+
+Verificado el 2026-12-02: el historial de consultas muestra las consultas de la
+app ejecutándose como `ANA_BOGOTA` con `FR_BRANCH_MANAGER` (caller's rights)
+junto al usuario de servicio de la plataforma con `SYSADMIN` (owner's rights)
+para la pestaña de evidencia.
 
 ## 9. Orquestación
 
@@ -547,7 +651,10 @@ Una misma tabla puede tener políticas de distintos tipos a la vez, y el resulta
 7. `06_rls_and_policies.sql` - tags de RLS, tablas de mapeo, políticas de acceso a filas, asociación de los tags de agregación y join, y `VALIDATE_ACME_GOVERNANCE()`.
 8. `07_semantic_view_and_agent.sql` - vista semántica, servicio Cortex Search y agente.
 9. `08_ml_churn.ipynb` - entrenamiento y scoring.
-10. Consumidores: `dashboards/`, `html_report/`, `streamlit/`, `sar/`.
+10. Consumidores: `dashboards/`, `html_report/`, `streamlit/`, `sar/`. Para la
+    app de gerentes de sucursal, ejecutar las secciones 1-4 de
+    `streamlit/branch_manager/setup.sql`, luego `snow streamlit deploy --replace`
+    desde ese directorio, y después las secciones 5-6.
 
 ## 11. Pendientes
 

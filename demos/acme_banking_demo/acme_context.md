@@ -91,7 +91,7 @@ Each persona maps to a functional role in Snowflake (see section 4). Personas de
 
 ### 2.1 Persona stories
 
-- **Ana, branch manager, Bogotá Chapinero (Colombia).** Opens the Streamlit app each morning. She sees her 12 accounts' customers and their balances. She does not see customers from other branches, even though the same tables hold them.
+- **Ana, branch manager, Bogotá (Colombia).** Opens the Streamlit app each morning and sees her two Bogotá branches, their customers and their balances. She does not see customers from other branches, even though the same tables hold them. Her colleague Carlos opens the same app and sees only Medellín. Deployed as the users `ANA_BOGOTA` and `CARLOS_MEDELLIN`.
 - **Marcelo, risk officer, São Paulo (Brazil).** Reviews AML alerts across all countries. He needs the national ID and full name to investigate, so his role is granted the full-visibility database roles for PII.
 - **Lucia, junior analyst in customer service.** Can ask how many tickets were opened last week by channel. She cannot pull individual tickets or customer names; the aggregation policy blocks row-level queries on customer data.
 - **Priya, data scientist.** Trains a churn model on the feature table. Customer keys are pseudonymized and PII columns are masked.
@@ -204,7 +204,7 @@ Card PAN, national IDs and passport numbers are additionally protected by a tag-
 |---|---|---|---|
 | AI/BI dashboards | Executives, finance, sales, marketing, risk | GOLD | Five dashboards: Executive KPIs, Finance and P&L, Sales pipeline, Marketing ROI, Risk and compliance |
 | HTML report | Board, quarterly | GOLD (pre-rendered) | Self-contained file with embedded data and charts |
-| Streamlit in Snowflake app | Branch managers | GOLD, RLS applied | Branch selector, customer list, account and transaction drill-down |
+| Streamlit in Snowflake app | Branch managers | GOLD, RLS applied | Branch selector, customer list, account and transaction drill-down. Runs with restricted caller's rights on a container runtime, so the row access policy filters by the viewer rather than by the app owner |
 | SAR app (Snowflake App Runtime) | Internal developers, partners | GOLD via REST API | API for loan eligibility simulation and product recommendations |
 | Cortex Agent | Business users | Semantic view over GOLD, Cortex Search on FAQs and complaints | Natural-language Q&A with verified queries |
 | ML model (Snowpark ML) | Data science, marketing | Feature table | Churn score and loan default score, registered in the model registry |

@@ -1,0 +1,17 @@
+definition_version: 2
+entities:
+  branch_manager:
+    type: streamlit
+    identifier:
+      name: ACME_BRANCH_MANAGER
+      database: PROD_ACME
+      schema: GOLD
+    query_warehouse: WH_ACME_BI
+    # Restricted caller's rights are only available on the container runtime.
+    # A warehouse runtime would run every query with owner's rights and the
+    # row access policies would resolve against the app owner, not the viewer.
+    runtime_name: SYSTEM$ST_CONTAINER_RUNTIME_PY3_11
+    compute_pool: SYSTEM_COMPUTE_POOL_CPU
+    main_file: streamlit_app.py
+    artifacts:
+      - streamlit_app.py
