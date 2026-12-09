@@ -22,6 +22,7 @@ PROD_ACME.RAW ──stream+task──▶ PROD_ACME.BRONZE ──DT──▶ PROD
 | Bronze | `BRONZE` | Nombres de columna en mayúsculas, columnas tipadas, `_LOADED_AT`, `_SOURCE_BATCH`, timestamps en UTC, importes `*_USD` | Tablas, alimentadas por streams y tasks |
 | Silver | `SILVER` | Joins, depuración, reglas de negocio derivadas | Dynamic tables, `TARGET_LAG = DOWNSTREAM` |
 | Gold | `GOLD` | Hechos, dimensiones, marts, KPI, tabla de features | Dynamic tables, `TARGET_LAG = '1 hour'` |
+| Semántica | `GOLD` | 46 vistas semánticas nativas `SV_<ÁREA>_<TEMA>` sobre las tablas de GOLD (sección 7) | `CREATE SEMANTIC VIEW`, `sql/07_semantic_views.sql` |
 | Gobierno | `GOVERNANCE` | Políticas, tags, mapeo RLS, procedimientos | Scripts SQL, propiedad de `SYSADMIN` |
 
 Nomenclatura:
@@ -70,7 +71,7 @@ Las cantidades de filas son objetivos. RAW conserva la forma original y BRONZE a
 | `FIN_TRANSACTIONS` | ~1,000,000 | `TRANSACTION_ID` | FK `ACCOUNT_ID`. Monto con signo, moneda, canal, categoría. |
 | `FIN_GL_ENTRIES` | ~1,000,000 | `GL_ENTRY_ID` | FK `ACCOUNT_CODE` al plan de cuentas; conciliado a diario con FIN_TRANSACTIONS. |
 | `FIN_FX_CONVERSIONS` | ~200,000 | `CONVERSION_ID` | Producto de cambio de divisas. FK `CUSTOMER_ID`, `FROM_ACCOUNT_ID`, `TO_ACCOUNT_ID`, `PRODUCT_ID`. Columnas: `FROM_CURRENCY`, `TO_CURRENCY`, `FROM_AMOUNT`, `TO_AMOUNT`, `RATE_APPLIED`, `SPREAD_BPS`, `CONVERSION_TS`, `CHANNEL`. Cubre los 90 pares direccionales entre las 10 monedas; cada conversión registra dos filas en FIN_TRANSACTIONS (débito y crédito). |
-| `FIN_BUDGETS` | ~1,800 | `(BRANCH_ID, PERIOD)` | Presupuesto mensual de ingresos y gastos por sucursal para los últimos 12 meses, en USD. |
+| `FIN_BUDGETS` | ~10,500 | `(BRANCH_ID, PERIOD)` | Presupuesto mensual de ingresos y gastos por sucursal, en USD. Reiniciado según el ritmo de la sucursal por `07b_data_fixes.sql`. |
 
 ### 3.3 Préstamos
 
@@ -191,8 +192,8 @@ SILVER y GOLD se construyen por completo con dynamic tables, así que no hay her
 - **Estrategia de lag.** GOLD es la última capa y nada de lo que la consume es una dynamic table, así que los lags de GOLD son los que mueven todo el grafo. SILVER es `DOWNSTREAM` y se refresca solo cuando GOLD lo necesita. Una tabla `DOWNSTREAM` sin consumidores downstream nunca se refresca y Snowflake no emite ninguna advertencia; por eso GOLD no usa `DOWNSTREAM`.
 - `refresh_mode_reason` en `INFORMATION_SCHEMA.DYNAMIC_TABLES` explica el modo que Snowflake resolvió para cada tabla.
 - **`REFRESH_MODE` es explícito, no `AUTO`.** `AUTO` se resuelve como FULL en casos que el refresco incremental sí admite, y lo hace en silencio. SILVER y los hechos de GOLD son `INCREMENTAL`; las dimensiones de GOLD que derivan valores «a día de hoy», los marts y la tabla de features quedan en `AUTO`. Tal como quedó desplegado, `AUTO` se resolvió como FULL en la mayoría y como ADAPTIVE en `MART_FINANCE_PL` y `MART_SALES_PIPELINE`, que Snowflake mantiene de forma incremental pero reinicializa cuando los cambios de un ciclo son grandes. Cualquiera de los dos está bien porque son las tablas pequeñas. Ponerlo explícito además falla rápido: una definición no admitida da error en el `CREATE` en lugar de degradarse sin avisar.
-- **El determinismo decide el modo de refresco.** El refresco incremental exige expresiones deterministas en la lista SELECT; `CURRENT_DATE` y `CURRENT_TIMESTAMP` solo se admiten dentro de `WHERE`, `HAVING` y `QUALIFY`. Una sola columna así pasa la tabla a FULL y, como una dynamic table en FULL no expone change tracking, todas las tablas downstream también quedan en FULL. Por eso SILVER no contiene ningún `CURRENT_DATE()` y se mantiene incremental, lo cual importa porque ahí están las tablas de millones de filas. Las columnas «a día de hoy» (`AGE_YEARS`, `TENURE_MONTHS`, `YEARS_OPEN`, `DAYS_SINCE_LAST_TRANSACTION`, `IS_CHURNED`) se derivan en las dimensiones de GOLD, que corren en FULL por diseño y son pequeñas. `IS_NON_PERFORMING` lee el estado del préstamo que el generador ya fijó, en lugar de recalcular la morosidad contra hoy.
-- **Adjuntar las políticas de acceso a filas no cuesta el refresco incremental.** Verificado el 2026-12-02: con `RLS_BRANCH_SCOPE` y `RLS_COUNTRY_SCOPE` puestos en ambos esquemas, las 19 tablas de SILVER y los 9 hechos de GOLD siguieron en `INCREMENTAL` (29 incrementales, 8 FULL por diseño, 2 ADAPTIVE). Las políticas leen una tabla de mapeo, lo que puede bloquear el refresco incremental, pero se resuelven como TRUE para `FR_DATA_ENGINEER`, así que Snowflake las trata como pass-through para el rol de refresco.
+- **El determinismo decide el modo de refresco.** El refresco incremental exige expresiones deterministas en la lista SELECT; `CURRENT_DATE` y `CURRENT_TIMESTAMP` solo se admiten dentro de `WHERE`, `HAVING` y `QUALIFY`. Una sola columna así pasa la tabla a FULL y, como una dynamic table en FULL no expone change tracking, todas las tablas downstream también quedan en FULL. Por eso SILVER no contiene ningún `CURRENT_DATE()` y se mantiene incremental, lo cual importa porque ahí están las tablas de millones de filas. Las columnas «a la fecha» (`AGE_YEARS`, `TENURE_MONTHS`, `DAYS_SINCE_LAST_TRANSACTION`, `IS_CHURNED`) se derivan en las dimensiones de GOLD, que corren en FULL por diseño y son pequeñas. Desde el 2026-12-04 se miden desde el último día de transacciones del conjunto de datos (el CTE `ref_date` de `DIM_CUSTOMER` y las ventanas de 90 días de `FEAT_CUSTOMER_FEATURES`), no desde `CURRENT_DATE()`, para que la fuga no se desplace con el tiempo; `YEARS_OPEN` y la antigüedad de empleados siguen usando `CURRENT_DATE()`. Un cliente está en fuga si está cerrado o inactivo 365 días (cerca de 22 por ciento; la ventana original de 90 días marcaba 55 por ciento porque los clientes transaccionan unas diez veces en seis años), y en riesgo entre 180 y 365 días. `IS_NON_PERFORMING` lee el estado del préstamo que el generador ya fijó, en lugar de recalcular la morosidad contra hoy.
+- **Políticas de acceso a filas y refresco incremental.** Una dynamic table que lee una tabla protegida incorpora la política en su propia consulta. Las políticas que consultan una tabla (aquí las tablas de mapeo RLS) mantienen incremental esa consulta solo si son transparentes (pass-through) para el rol de refresco, y Snowflake lo reconoce a través de funciones permitidas como `IS_ROLE_IN_SESSION`, no de `IS_DATABASE_ROLE_IN_SESSION`. Incidente del 2026-12-02: con una búsqueda `EXISTS` correlacionada y solo el bypass por rol de base de datos, `INT_CUSTOMERS` e `INT_EMPLOYEES` fallaron (`Change tracking is not supported on queries with correlated subquery expressions`), las otras 17 tablas de SILVER se suspendieron automáticamente y SILVER quedó congelado hasta el 2026-12-04. Las políticas ahora empiezan con `IS_ROLE_IN_SESSION('FR_DATA_ENGINEER')`, el rol de refresco, y usan una búsqueda `IN (SELECT ...)` no correlacionada. Verificado el 2026-12-04: las 19 tablas de SILVER están `INCREMENTAL` y activas, junto con los 9 hechos de GOLD y `DIM_PRODUCT` (29 incrementales, 8 FULL por diseño, 2 ADAPTIVE). Tras cambiar una política, revisa `DYNAMIC_TABLE_REFRESH_HISTORY` con `ERROR_ONLY => TRUE`: `refresh_mode` sigue en `INCREMENTAL` en una tabla que ya no puede refrescarse.
 - **Cuatro tablas de GOLD son terminales y nada downstream las consume:** `DIM_PRODUCT`, `DIM_EMPLOYEE` y los marts. Se refrescan con su propio lag de 1 hora, así que se llenan solas, pero una construcción manual completa debe refrescarlas de forma explícita o quedan vacías. `DIM_PRODUCT` tampoco alimenta nada, por lo que `SILVER.INT_CONTRACTS` (su única entrada que ninguna otra tabla lee) queda vacía hasta que `DIM_PRODUCT` se refresque.
 - **Geografía en todas las tablas.** Cada tabla de SILVER y GOLD lleva `BRANCH_ID` y `COUNTRY_CODE` para que las políticas de acceso a filas basadas en tags resuelvan (sección 6.4). `DIM_PRODUCT` es la única excepción, porque un producto no tiene geografía; el control 8 de validación la exime.
 - **Las dimensiones son tipo 1.** El generador trunca y recarga en lugar de actualizar filas, así que no hay historial de cambios con el que construir versiones. SCD2 sería posible con una dynamic table de incrementalización personalizada (`REFRESH USING (MERGE INTO SELF ...)`) cuando la fuente produzca cambios.
@@ -230,16 +231,18 @@ Otorgamientos:
 
 | Rol funcional | Roles de base de datos |
 |---|---|
-| `FR_RISK_COMPLIANCE` | `RL_DB_DDM_FULL_AR`, `RL_DB_RO_AR` |
-| `FR_CFO_FINANCE` | `RL_DB_PART_AR`, `RL_DB_RO_AR` |
-| `FR_BRANCH_MANAGER` | `RL_DB_PART_AR`, `RL_DB_RO_AR` (filas limitadas por `RLS_BRANCH_SCOPE`) |
-| `FR_COUNTRY_DIRECTOR` | `RL_DB_PART_AR`, `RL_DB_RO_AR` (filas limitadas por `RLS_COUNTRY_SCOPE`) |
-| `FR_SALES_MANAGER` | `RL_DB_PART_AR`, `RL_DB_RO_AR` |
-| `FR_MARKETING_ANALYST` | `RL_DB_RO_AR` (sin tags de PII otorgados) |
-| `FR_CUSTOMER_SERVICE_JUNIOR` | `RL_DB_RO_AR` solo en GOLD |
-| `FR_DATA_SCIENTIST` | `RL_DB_RO_AR` en SILVER y GOLD |
-| `FR_APP_CONSUMER` | `RL_DB_RO_AR` solo en GOLD |
-| `FR_DATA_ENGINEER` | `RL_DB_RW_AR`, `RL_DB_DDM_FULL_AR` (necesarios para las cargas) |
+| `FR_RISK_COMPLIANCE` | `RL_DB_DDM_FULL_AR`, `RL_DB_RO_AR`, `RL_PII_GEO_FULL_AR` |
+| `FR_CFO_FINANCE` | `RL_DB_PART_AR`, `RL_SC_GOLD_RO_AR` |
+| `FR_BRANCH_MANAGER` | `RL_DB_PART_AR`, `RL_SC_GOLD_RO_AR`, `RL_SC_SILVER_RO_AR` (filas limitadas por `RLS_BRANCH_SCOPE`) |
+| `FR_COUNTRY_DIRECTOR` | `RL_DB_PART_AR`, `RL_SC_GOLD_RO_AR`, `RL_SC_SILVER_RO_AR` (filas limitadas por `RLS_COUNTRY_SCOPE`) |
+| `FR_SALES_MANAGER` | `RL_DB_PART_AR`, `RL_SC_GOLD_RO_AR` |
+| `FR_MARKETING_ANALYST` | `RL_SC_GOLD_RO_AR` (sin roles PII: valores enmascarados) |
+| `FR_CUSTOMER_SERVICE_JUNIOR` | `RL_SC_GOLD_RO_AR` |
+| `FR_DATA_SCIENTIST` | `RL_SC_GOLD_RO_AR`, `RL_SC_SILVER_RO_AR`, `RL_SC_ML_RW_AR` |
+| `FR_APP_CONSUMER` | `RL_SC_GOLD_RO_AR` |
+| `FR_DATA_ENGINEER` | `RL_DB_RW_AR`, `RL_DB_DDM_FULL_AR` (necesario para las cargas), `RL_PII_GEO_FULL_AR` (otorgado en `06`) |
+
+Los permisos se verificaron el 2026-12-04 con `SNOWFLAKE.ACCOUNT_USAGE.GRANTS_TO_ROLES`. Las lecturas de SILVER y GOLD se otorgan con los roles de esquema `RL_SC_<ESQUEMA>_RO_AR`, no con `RL_DB_RO_AR`; solo `FR_RISK_COMPLIANCE` lee toda la base.
 
 Los roles de PII completo y parcial también se otorgan por categoría, con `RL_PII_<CATEGORIA>_FULL_AR` o `RL_PII_<CATEGORIA>_PART_AR`, de modo que un rol pueda ver identificadores pero no nombres.
 
@@ -335,7 +338,8 @@ El RLS usa [políticas de acceso a filas basadas en tags](https://docs.snowflake
 **Lógica de las políticas**
 
 - Las sesiones con `RL_PII_GEO_FULL_AR` ven todas las filas. Ese rol de base de datos existe para esto: el alcance de filas es un asunto distinto del enmascaramiento de columnas, así que las políticas no evalúan `RL_DB_DDM_FULL_AR` (que gobierna la visibilidad del PII) ni `RL_DB_RW_AR` (acceso de escritura). Evaluar aquí el rol de enmascaramiento significaría que otorgar PII sin enmascarar también levanta en silencio el filtro de filas. Se otorga a `FR_RISK_COMPLIANCE` y `FR_DATA_ENGINEER`.
-- Los roles que no tienen ni `FR_BRANCH_MANAGER` ni `FR_COUNTRY_DIRECTOR` quedan sin filtrar por la cláusula `NOT IS_ROLE_IN_SESSION(...)`, que es también lo que permite a los refrescos de las dynamic tables leer todas las filas.
+- El rol de refresco va primero: `IS_ROLE_IN_SESSION('FR_DATA_ENGINEER')` hace la política transparente para los refrescos de las dynamic tables, lo que mantiene incrementales a SILVER y a los hechos de GOLD (sección 5.2). Mantén esa cláusula primera y sobre una función permitida.
+- Los roles que no tienen ni `FR_BRANCH_MANAGER` ni `FR_COUNTRY_DIRECTOR` quedan sin filtrar por la cláusula `NOT IS_ROLE_IN_SESSION(...)`.
 - `FR_BRANCH_MANAGER` solo ve las filas cuyo `BRANCH_ID` está mapeado al usuario actual en `RLS_BRANCH_ACCESS`. Un gerente sin mapeo no ve ninguna fila.
 - `FR_COUNTRY_DIRECTOR` solo ve las filas cuyo `COUNTRY_CODE` está mapeado al usuario actual en `RLS_COUNTRY_ACCESS`. Un director sin mapeo no ve ninguna fila.
 - Los demás roles funcionales (CFO, ventas, marketing, ciencia de datos, consumidor de apps) no tienen restricción de filas; se limitan con enmascaramiento, proyección, agregación y política de joins.
@@ -347,22 +351,22 @@ CREATE TAG IF NOT EXISTS GOVERNANCE.TAGS.RLS_COUNTRY_SCOPE;
 
 CREATE OR REPLACE ROW ACCESS POLICY GOVERNANCE.POLICIES.RAP_BRANCH
 AS (BRANCH_ID NUMBER) RETURNS BOOLEAN ->
-    IS_DATABASE_ROLE_IN_SESSION('RL_PII_GEO_FULL_AR')
+    IS_ROLE_IN_SESSION('FR_DATA_ENGINEER')
+    OR IS_DATABASE_ROLE_IN_SESSION('RL_PII_GEO_FULL_AR')
     OR NOT IS_ROLE_IN_SESSION('FR_BRANCH_MANAGER')
-    OR EXISTS (
-        SELECT 1 FROM GOVERNANCE.POLICIES.RLS_BRANCH_ACCESS m
+    OR BRANCH_ID IN (
+        SELECT m.ALLOWED_BRANCH_ID FROM GOVERNANCE.POLICIES.RLS_BRANCH_ACCESS m
         WHERE m.USER_NAME = CURRENT_USER()
-          AND m.ALLOWED_BRANCH_ID = BRANCH_ID
     );
 
 CREATE OR REPLACE ROW ACCESS POLICY GOVERNANCE.POLICIES.RAP_COUNTRY
 AS (COUNTRY_CODE VARCHAR) RETURNS BOOLEAN ->
-    IS_DATABASE_ROLE_IN_SESSION('RL_PII_GEO_FULL_AR')
+    IS_ROLE_IN_SESSION('FR_DATA_ENGINEER')
+    OR IS_DATABASE_ROLE_IN_SESSION('RL_PII_GEO_FULL_AR')
     OR NOT IS_ROLE_IN_SESSION('FR_COUNTRY_DIRECTOR')
-    OR EXISTS (
-        SELECT 1 FROM GOVERNANCE.POLICIES.RLS_COUNTRY_ACCESS m
+    OR COUNTRY_CODE IN (
+        SELECT m.ALLOWED_COUNTRY_CODE FROM GOVERNANCE.POLICIES.RLS_COUNTRY_ACCESS m
         WHERE m.USER_NAME = CURRENT_USER()
-          AND m.ALLOWED_COUNTRY_CODE = COUNTRY_CODE
     );
 
 -- Asocia cada política a su tag. RESTRICTIVE es el valor por defecto; se escribe por claridad.
@@ -509,9 +513,108 @@ Una misma tabla puede tener políticas de distintos tipos a la vez, y el resulta
 
 ## 7. Capa semántica e IA
 
-- Vista semántica `GOLD.SV_ACME_BANKING` sobre los hechos, dimensiones y marts de GOLD. Las métricas incluyen depósitos totales, margen financiero neto, gasto con tarjeta, ratio de morosidad (NPL), valor del pipeline de ventas, ROI de campañas y tasa de fuga.
-- Servicio Cortex Search `GOLD.CS_COMPLAINTS` sobre descripciones de reclamos y artículos de FAQ (`GOVERNANCE.SEED.FAQ`).
-- Agente Cortex `AGENT_ACME_BANKING`, que usa la vista semántica para preguntas estructuradas y el servicio de búsqueda para texto de políticas y reclamos. Las consultas verificadas se curan para las 20 preguntas de negocio principales.
+- 46 vistas semánticas nativas en `PROD_ACME.GOLD` (`sql/07_semantic_views.sql`, ejecutado el 2026-12-04), con nombre `SV_<ÁREA>_<TEMA>`: cinco por área (REF, CUS, FIN, LND, CRD, SLS, MKT, RSK, SUP) más `SV_EXEC_BANK_360`. Incluyen 64 consultas verificadas. Las crea `FR_DATA_ENGINEER`; `RL_SC_GOLD_RW_AR` tiene `CREATE SEMANTIC VIEW` y `RL_SC_GOLD_RO_AR` tiene `SELECT` sobre vistas semánticas futuras. Las políticas de enmascaramiento, acceso a filas, agregación y unión de las tablas GOLD aplican a toda consulta, por lo que cada rol solo ve lo que le corresponde.
+- Cada vista responde preguntas de un tema. Se consulta a Cortex Analyst o al agente en lenguaje natural y la vista aporta métricas, dimensiones y comparaciones de tiempo:
+
+**Referencia** (`REF_`)
+
+| Semantic view | Source | Qué se obtiene |
+|---|---|---|
+| `SV_REF_PRODUCT_CATALOG` | DIM_PRODUCT | Adopción de cada producto: cuentas, saldos, préstamos, tarjetas, contratos y spread promedio, por familia y categoría. |
+| `SV_REF_BRANCH_NETWORK` | DIM_BRANCH | Tamaño y salud de cada sucursal: clientes, depósitos, préstamos, relación préstamo/depósito, fuga, productividad del personal y presupuestos, por ciudad, país y región. |
+| `SV_REF_PRODUCT_ADOPTION_BY_GEO` | FCT_TRANSACTIONS + DIM_PRODUCT | Dónde y cómo se usa cada producto: cantidad y volumen de transacciones por familia de producto, país, región, canal y mes. |
+| `SV_REF_FX_PRICING` | FCT_FX_CONVERSIONS | Precios de cambio de divisas: conversiones, volumen, spread aplicado e ingreso por spread por par de monedas, canal, país y mes, con variación MoM y YoY. |
+| `SV_REF_ORG_STRUCTURE` | DIM_EMPLOYEE | Dotación por cargo, departamento, gerente, antigüedad y sucursal, con antigüedad promedio y tamaño de equipo. |
+
+**Clientes** (`CUS_`)
+
+| Semantic view | Source | Qué se obtiene |
+|---|---|---|
+| `SV_CUS_CUSTOMER_360` | DIM_CUSTOMER | Cliente 360: clientes, depósitos, préstamos, productos, score crediticio, antigüedad y fuga por segmento, geografía y sucursal, más concentración de depósitos. |
+| `SV_CUS_CHURN` | FEAT_CUSTOMER_FEATURES | Quién se fugó o está en riesgo, según comportamiento a 90 días, profundidad de productos, fricción de servicio y banda de crédito. |
+| `SV_CUS_SEGMENTATION` | DIM_CUSTOMER | Niveles de valor del cliente y penetración de venta cruzada (préstamo, tarjeta, moneda extranjera) por banda de ingreso, edad y geografía. |
+| `SV_CUS_CONSENT_PRIVACY` | DIM_CUSTOMER | Cobertura de consentimientos: clientes con y sin consentimiento activo por segmento, país e idioma. |
+| `SV_CUS_ACQUISITION` | DIM_CUSTOMER | Clientes nuevos por mes, trimestre y año por segmento, país y sucursal, con retención y crecimiento acumulado. |
+
+**Finanzas** (`FIN_`)
+
+| Semantic view | Source | Qué se obtiene |
+|---|---|---|
+| `SV_FIN_PL` | MART_FINANCE_PL | Créditos, débitos y movimiento neto mensual del libro mayor por país, sucursal y cuenta, con MoM y YoY. Solo cuentas de depósitos, no es un estado de resultados completo. |
+| `SV_FIN_BRANCH_BUDGET` | MART_BRANCH_PERFORMANCE | Resultados de sucursal contra presupuesto: ingresos, bandas de cumplimiento, costo/ingreso presupuestado, depósitos, préstamos e indicadores de servicio. |
+| `SV_FIN_DAILY_KPIS` | MART_DAILY_KPIS | KPIs diarios del banco: flujos, mezcla de ingresos, gasto con tarjeta, divisas, cobros de préstamos y pagos atrasados, con MoM y YoY. |
+| `SV_FIN_TRANSACTIONS` | FCT_TRANSACTIONS | Entradas, salidas y mezcla de canales de las transacciones por categoría, moneda, familia de producto, segmento y geografía. |
+| `SV_FIN_GL_DETAIL` | FCT_GL_ENTRIES | Vista de contraloría del libro mayor: asientos por cuenta, tipo, lado, moneda, mes y sucursal, con verificación de balance y detección de variaciones. |
+
+**Créditos** (`LND_`)
+
+| Semantic view | Source | Qué se obtiene |
+|---|---|---|
+| `SV_LND_PORTFOLIO` | DIM_CUSTOMER | Cartera de préstamos por segmento, banda de crédito y geografía: deudores, saldo, exposición morosa y relación préstamo/depósito. |
+| `SV_LND_REPAYMENT` | FCT_LOAN_PAYMENTS | Comportamiento de pago: capital e intereses pagados, pagos a tiempo y atrasados, tramos de mora y días de atraso. |
+| `SV_LND_ASSET_QUALITY` | MART_RISK_COMPLIANCE | Calidad de activos por mes de originación, país y sucursal: originaciones, saldo, exposición morosa y ratio NPL (vista por cosecha). |
+| `SV_LND_PRODUCT_PROFITABILITY` | FCT_LOAN_PAYMENTS + DIM_PRODUCT | Desempeño de productos de crédito: intereses y capital recibidos, participación de intereses, tasa de atraso y adopción por producto, segmento y geografía. |
+| `SV_LND_CUSTOMER_EXPOSURE` | DIM_CUSTOMER + FEAT_CUSTOMER_FEATURES | Exposición de deudores y prioridad de cobranza: préstamos, préstamos morosos, depósitos e historial de atrasos por cliente. |
+
+**Tarjetas** (`CRD_`)
+
+| Semantic view | Source | Qué se obtiene |
+|---|---|---|
+| `SV_CRD_SPEND` | FCT_CARD_TRANSACTIONS | Gasto con tarjeta por tipo, red, categoría de comercio, estado, país y mes, con tasa de aprobación y ticket promedio. |
+| `SV_CRD_DISPUTES` | FCT_CARD_TRANSACTIONS | Disputas de tarjeta: tasa de disputa, valor disputado, motivos, resultados y tiempo de resolución. |
+| `SV_CRD_MERCHANT` | FCT_CARD_TRANSACTIONS | Análisis de comercios y categorías: gasto, tickets, clientes, participación del gasto y tasa de disputa. |
+| `SV_CRD_PORTFOLIO` | DIM_CUSTOMER + FEAT_CUSTOMER_FEATURES | Penetración de tarjetas, tarjetas por titular y actividad a 90 días por segmento, banda de crédito y geografía. |
+| `SV_CRD_COUNTRY_TRENDS` | MART_DAILY_KPIS | Tendencias de tarjetas por país y mes: gasto, transacciones, disputas, ticket y participación del total, con MoM y YoY. |
+
+**Ventas** (`SLS_`)
+
+| Semantic view | Source | Qué se obtiene |
+|---|---|---|
+| `SV_SLS_PIPELINE` | MART_SALES_PIPELINE | Pipeline, pipeline ponderado, ganadas, perdidas, tasa de cierre y tamaño de negocio por mes de cierre, familia de producto, origen del lead y geografía. |
+| `SV_SLS_REP_PERFORMANCE` | DIM_EMPLOYEE | Resultados de ejecutivos contra meta: monto ganado, bandas de cumplimiento, tasa de cierre y pipeline abierto por empleado, gerente y sucursal. |
+| `SV_SLS_LEAD_FUNNEL` | FCT_OPPORTUNITIES | Embudo de lead a venta: oportunidades por etapa, ganadas, perdidas, conversión y ciclo de venta por origen, producto y mes. |
+| `SV_SLS_PRODUCT_WINS` | FCT_OPPORTUNITIES | Negocio ganado por producto: monto firmado, contratos, negocio promedio y participación por familia, producto, mes y geografía. |
+| `SV_SLS_BRANCH_SALES` | FCT_OPPORTUNITIES + DIM_BRANCH | Comparación de ventas por sucursal: pipeline, ganadas y tasa de cierre junto al tamaño, personal y clientes de la sucursal. |
+
+**Marketing** (`MKT_`)
+
+| Semantic view | Source | Qué se obtiene |
+|---|---|---|
+| `SV_MKT_CAMPAIGN_ROI` | MART_MARKETING_ROI | Embudo y ROI de campañas: impresiones, clics, conversiones, ingresos, CTR y tasa de conversión. Presupuesto y ROI solo son correctos agrupando por campaign_id. |
+| `SV_MKT_FUNNEL` | FCT_CAMPAIGN_EVENTS | Embudo de marketing a nivel de evento por campaña, canal, segmento, país y mes, incluyendo alcance. |
+| `SV_MKT_CHANNEL_MIX` | FCT_CAMPAIGN_EVENTS | Mezcla y eficiencia de canales: participación de conversiones e ingresos por canal, con ingreso por conversión por región y mes. |
+| `SV_MKT_LEAD_ATTRIBUTION` | FCT_OPPORTUNITIES | Atribución de campaña a ventas: oportunidades, ganadas y monto firmado por id de campaña, origen del lead y familia de producto. |
+| `SV_MKT_SEGMENT_RESPONSE` | FCT_CAMPAIGN_EVENTS + DIM_CUSTOMER | Quién responde a las campañas: clics, conversiones e ingresos por segmento, banda de crédito y edad, sin exponer ids de cliente. |
+
+**Riesgo y cumplimiento** (`RSK_`)
+
+| Semantic view | Source | Qué se obtiene |
+|---|---|---|
+| `SV_RSK_AML_ALERTS` | FCT_AML_ALERTS | Alertas AML por regla, estado, banda de score, canal y geografía: volumen, alertas abiertas, SAR presentados, falsos positivos y valor disparador. |
+| `SV_RSK_COMPLIANCE_MART` | MART_RISK_COMPLIANCE | Posición mensual de cumplimiento por país y sucursal: alertas AML, SAR, reclamos, escalamientos y revisiones KYC y fallas, con MoM y YoY. |
+| `SV_RSK_CREDIT_RISK` | FEAT_CUSTOMER_FEATURES | Riesgo de crédito por banda, segmento y geografía: tasa de incumplimiento, exposición de clientes en default, atrasos de pago y score crediticio. |
+| `SV_RSK_HIGH_RISK_CUSTOMERS` | FCT_AML_ALERTS + DIM_CUSTOMER | Clientes detrás de alertas AML: cantidad de alertas, SAR y valor disparador junto al perfil del cliente. Los nombres requieren acceso PII sin enmascarar. |
+| `SV_RSK_ALERT_OPERATIONS` | FCT_AML_ALERTS | Operación de alertas AML: antigüedad del backlog, alertas abiertas más antiguas, ingreso por mes y conversión a SAR por regla y sucursal. |
+
+**Soporte al cliente** (`SUP_`)
+
+| Semantic view | Source | Qué se obtiene |
+|---|---|---|
+| `SV_SUP_TICKETS` | FCT_SUPPORT_TICKETS | Tickets de soporte por canal, prioridad, tema, segmento y geografía: volúmenes, tickets abiertos, tiempo de atención y clientes atendidos. |
+| `SV_SUP_SLA` | FCT_SUPPORT_TICKETS | Cumplimiento de SLA: tasa de cumplimiento, incumplimientos y tiempo de atención por prioridad, canal, sucursal, país y mes. |
+| `SV_SUP_BACKLOG` | FCT_SUPPORT_TICKETS | Backlog de soporte abierto y su antigüedad por prioridad, canal y sucursal. |
+| `SV_SUP_CUSTOMER_EXPERIENCE` | FEAT_CUSTOMER_FEATURES | ¿El mal servicio se relaciona con la fuga? Tasa de fuga por cantidad de tickets, incumplimientos de SLA y reclamos por cliente. |
+| `SV_SUP_CHANNEL_EFFICIENCY` | FCT_SUPPORT_TICKETS | Eficiencia de canales de soporte: participación de tickets, tiempo de atención y tasa de SLA por canal, región y mes. |
+
+**Ejecutivo**
+
+| Semantic view | Source | Qué se obtiene |
+|---|---|---|
+| `SV_EXEC_BANK_360` | MART_DAILY_KPIS + MART_BRANCH_PERFORMANCE + MART_RISK_COMPLIANCE | Vista ejecutiva del banco: ingresos, flujos, saldos, cumplimiento de presupuesto, fuga, ratio NPL y cumplimiento normativo por mes, país, región y sucursal. |
+
+- Salvedades conocidas: `MART_MARKETING_ROI` repite el presupuesto de la campaña en cada fila de país y sucursal, por lo que presupuesto y ROI solo son correctos agrupando por `campaign_id`; GOLD no tiene OPEX real, así que costo/ingreso usa `OPEX_BUDGET_USD`; las métricas de antigüedad (`SV_RSK_ALERT_OPERATIONS`, `SV_SUP_BACKLOG`) se miden a la fecha actual al consultar.
+- Planificado, aún no construido: servicio Cortex Search `GOLD.CS_COMPLAINTS` sobre descripciones de reclamos y artículos de FAQ (`GOVERNANCE.SEED.FAQ`).
+- Planificado, aún no construido: agente Cortex `AGENT_ACME_BANKING`, que usa la vista semántica para preguntas estructuradas y el servicio de búsqueda para texto de políticas y reclamos. Las consultas verificadas se curan para las 20 preguntas de negocio principales.
 
 ## 8. Consumidores
 
@@ -519,7 +622,7 @@ Una misma tabla puede tener políticas de distintos tipos a la vez, y el resulta
 |---|---|---|---|
 | Dashboards ejecutivo, finanzas, ventas, marketing, riesgo | Dashboards AI/BI | GOLD | Según rol |
 | Informe trimestral para el directorio | HTML autocontenido (reglas de html-authoring) | GOLD exportado a JSON en tiempo de construcción | Se comparte como archivo; sin llamadas de red en ejecución |
-| App para gerentes de sucursal | Streamlit en Snowflake, container runtime | GOLD, RLS | `FR_BRANCH_MANAGER` |
+| Vista ejecutiva para gerentes de sucursal | Streamlit en Snowflake, container runtime | Vistas semánticas y tablas de GOLD, RLS | `FR_BRANCH_MANAGER` |
 | API para socios e interna | App SAR (FastAPI) con `APPLICATION SERVICE` | GOLD | `FR_APP_CONSUMER` |
 | Preguntas y respuestas de negocio | Agente Cortex | Vista semántica y Cortex Search | `FR_APP_CONSUMER` |
 | Scores de fuga e impago | Modelo Snowpark ML y procedimiento de scoring | Tablas FEAT | `FR_DATA_SCIENTIST` |
@@ -572,13 +675,36 @@ pendiente en lugar de promediar un ratio.
 
 `PROD_ACME.GOLD.ACME_BRANCH_MANAGER`, desplegada con `snow streamlit deploy`
 a partir de `snowflake.yml`. Archivos: `streamlit_app.py`, `snowflake.yml`,
-`setup.sql`.
+`setup.sql`, `.streamlit/config.toml`.
 
-La app no contiene lógica de control de acceso. Sus consultas leen `GOLD` sin
-ningún predicado que limite las sucursales que puede ver quien la abre; el
+La app no contiene lógica de control de acceso. Sus consultas leen `GOLD` (tablas y
+vistas semánticas) sin ningún predicado que limite las sucursales que puede ver quien la abre; el
 filtrado lo hacen `RAP_BRANCH` y `RAP_COUNTRY`. El selector de sucursal se
 llena desde `DIM_BRANCH`, así que un gerente mapeado a dos sucursales ve dos
 opciones.
+
+**Secciones.** La app es una vista ejecutiva con un selector de alcance (todas las
+sucursales visibles, o una) y un control de meses mostrados en la barra lateral.
+Un control segmentado elige una sección y solo se ejecutan las consultas de esa
+sección.
+
+| Sección | Qué muestra | Fuente |
+|---|---|---|
+| Executive summary | Ingresos, ingresos vs año anterior, flujo neto y volumen con variaciones MoM/YoY y sparklines; clientes, depósitos, préstamos, préstamo/depósito; SLA, ratio NPL, fuga, alertas AML abiertas; hallazgos redactados automáticamente; ingresos vs año anterior, mezcla de ingresos, dinero que entra y sale | `SV_FIN_DAILY_KPIS`, `SV_FIN_BRANCH_BUDGET`, `SV_LND_ASSET_QUALITY`, `SV_RSK_AML_ALERTS`, `SV_SUP_SLA` |
+| Growth and revenue | Mezcla de canales, volumen por familia de producto, pipeline de ventas (abierto, ponderado, ganado), gasto con tarjeta y tasa de aprobación, principales categorías de comercio | `SV_FIN_TRANSACTIONS`, `SV_SLS_PIPELINE`, `SV_CRD_SPEND` |
+| Risk and compliance | Ratio NPL, tasa de pagos atrasados, tasas de falla KYC y escalamiento, NPL por año de originación, tasa de incumplimiento por banda de crédito, tramos de mora, alertas AML por regla | `SV_LND_ASSET_QUALITY`, `SV_LND_REPAYMENT`, `SV_RSK_CREDIT_RISK`, `SV_RSK_AML_ALERTS`, `SV_RSK_COMPLIANCE_MART` |
+| Service and churn | SLA cumplido, tiempo de atención, tickets abiertos y antiguos, fuga por un factor elegido, clientes y depósitos en riesgo por segmento | `SV_SUP_SLA`, `SV_SUP_BACKLOG`, `SV_CUS_CHURN` |
+| Customer detail | Principales clientes, detalle de transacciones por cliente, últimos tickets (nivel fila, PII enmascarada por política) | `DIM_CUSTOMER`, `FCT_TRANSACTIONS`, `FCT_SUPPORT_TICKETS` |
+| Data protection | Una muestra de clientes tal como los lee este rol (enmascarados), un cliente ficticio visto con los roles completo, parcial y sin acceso, la lista en vivo de políticas sobre `DIM_CUSTOMER` y un botón que intenta leer cédulas y es detenido por la projection policy | `DIM_CUSTOMER`, `INT_CUSTOMERS`, `INFORMATION_SCHEMA.POLICY_REFERENCES` |
+| Access evidence | Owner's vs caller's rights, para una tabla y para una vista semántica | `DIM_BRANCH`, `SV_FIN_BRANCH_BUDGET` |
+
+Las vistas semánticas solo agregan, por lo que las listas a nivel de fila siguen
+en tablas de GOLD. Una vista semántica lee las mismas tablas protegidas por
+políticas, así que `RAP_BRANCH` limita cada KPI a quien mira la app sin ningún
+predicado en la app. Una política aún puede bloquear un panel (por ejemplo una
+política de agregación sobre un grupo muy pequeño); la app lo muestra como
+advertencia en lugar de romper la página. El tema se define en
+`.streamlit/config.toml` (incluido en `artifacts`).
 
 Esto exige **restricted caller's rights**, con tres restricciones duras:
 
@@ -589,8 +715,8 @@ Esto exige **restricted caller's rights**, con tres restricciones duras:
   warehouse runtime de esta app no puede demostrar RLS.
 - **Caller grants.** La app no puede usar un privilegio de quien la abre salvo
   que un administrador lo permita: `GRANT CALLER USAGE` sobre la base de datos,
-  el esquema y el warehouse, y `GRANT INHERITED CALLER SELECT ON ALL DYNAMIC
-  TABLES IN SCHEMA PROD_ACME.GOLD`, todo al rol propietario de la app.
+  el esquema y el warehouse, `GRANT INHERITED CALLER SELECT ON ALL DYNAMIC TABLES IN SCHEMA PROD_ACME.GOLD`
+  y lo mismo sobre `ALL SEMANTIC VIEWS`, más `CALLER USAGE` sobre el esquema SILVER e `INHERITED CALLER SELECT` sobre sus dynamic tables para la demo de projection policy, todo al rol propietario de la app.
   Otorgarlos requiere `MANAGE CALLER GRANTS ON ACCOUNT`.
 - **El rol por defecto del espectador.** Una sesión de caller's rights usa el
   `DEFAULT_ROLE` del usuario, no el rol seleccionado en Snowsight, y los roles
@@ -628,11 +754,99 @@ app ejecutándose como `ANA_BOGOTA` con `FR_BRANCH_MANAGER` (caller's rights)
 junto al usuario de servicio de la plataforma con `SYSADMIN` (owner's rights)
 para la pestaña de evidencia.
 
+### 8.3 Executive Ledger con Ask Cortex Analyst (`executive_analyst/`)
+
+App en Next.js y React con las mismas siete secciones de 8.2 y un panel **Ask
+Cortex Analyst** en cada página. Se ejecuta como un servicio de Snowpark
+Container Services (`PROD_ACME.GOLD.ACME_EXECUTIVE_ANALYST`) en el mismo compute
+pool que 8.2, `SYSTEM_COMPUTE_POOL_CPU`.
+
+**Por qué un servicio de contenedor y no Snowflake App Runtime.** App Runtime deja
+que la plataforma elija el cómputo: el manifiesto `snowflake-app` de Snowflake CLI
+3.33 no tiene un campo de compute pool, así que no se puede fijar el pool
+compartido. Las apps de Python y Streamlit en App Runtime corren solo en
+serverless. El código usa `@snowflake/sar-sdk`, que soporta SPCS, así que pasarlo
+a App Runtime después es quitar el Dockerfile y desplegar con `snow app deploy`.
+
+**Identidad.** La especificación del servicio activa
+`capabilities.securityContext.executeAsCaller`. Snowflake agrega el token del
+usuario autenticado a cada petición y la app ejecuta con él cada consulta y cada
+llamada a Cortex Analyst. Por eso la política de filas, el enmascaramiento y la
+política de proyección aplican a la página y a las respuestas de Analyst.
+
+**Cómo responde el panel.** El navegador envía el identificador de la página y la
+conversación a `/api/analyst`. El servidor asocia la página con sus vistas
+semánticas, llama a `POST /api/v2/cortex/analyst/message` con el token del
+usuario y ejecuta cada bloque SQL devuelto en la misma conexión del usuario si es
+un único `SELECT` o `WITH`. La respuesta trae el texto, sugerencias, las filas
+(máximo 500) y el SQL.
+
+| Página | Cortex Analyst lee |
+| --- | --- |
+| Red de sucursales (página de inicio, mapa) | `SV_FIN_BRANCH_BUDGET`, `SV_EXEC_BANK_360`, `SV_CUS_CHURN` |
+| Resumen ejecutivo | `SV_EXEC_BANK_360`, `SV_FIN_BRANCH_BUDGET`, `SV_FIN_DAILY_KPIS` |
+| Crecimiento e ingresos | `SV_FIN_TRANSACTIONS`, `SV_SLS_PIPELINE`, `SV_SLS_LEAD_FUNNEL`, `SV_CRD_SPEND` |
+| Riesgo y cumplimiento | `SV_LND_ASSET_QUALITY`, `SV_LND_REPAYMENT`, `SV_RSK_CREDIT_RISK`, `SV_RSK_AML_ALERTS`, `SV_RSK_COMPLIANCE_MART` |
+| Servicio y fuga | `SV_SUP_SLA`, `SV_SUP_BACKLOG`, `SV_CUS_CHURN`, `SV_SUP_CUSTOMER_EXPERIENCE` |
+| Detalle de clientes | `SV_CUS_CUSTOMER_360`, `SV_LND_CUSTOMER_EXPOSURE` |
+| Protección de datos | `SV_CUS_CUSTOMER_360`, `SV_RSK_HIGH_RISK_CUSTOMERS` |
+| Evidencia de acceso | `SV_FIN_BRANCH_BUDGET` |
+
+**Despliegue.** `executive_analyst/setup.sql` tiene el orden: permisos del
+propietario (caller grants sobre GOLD, SILVER, el warehouse y las vistas
+semánticas, `BIND SERVICE ENDPOINT`), repositorio de imágenes
+`PROD_ACME.GOLD.ACME_IMAGES`, `docker build` y `push`, `CREATE SERVICE`, permisos
+del service role y verificación.
+
+**Permisos que necesita Cortex Analyst (confirmado el 2026-12-07).** Además de los caller
+grants sobre tablas, vistas semánticas y el warehouse, el propietario de la app necesita
+`GRANT CALLER DATABASE ROLE SNOWFLAKE.CORTEX_USER TO ROLE SYSADMIN` (ejecutado como
+`ACCOUNTADMIN`, que tiene `MANAGE CALLER GRANTS`). Sin él, Analyst responde HTTP 403 aunque
+`PUBLIC` tenga `CORTEX_USER`, porque una sesión restricted caller solo puede usar los
+database roles con los que el propietario tiene permitido ejecutar. El rol por defecto del
+usuario también debe poder hacer `SELECT` sobre las vistas semánticas
+(`RL_SC_GOLD_RO_AR`): la app ignora los roles secundarios, así que un usuario cuyo rol por
+defecto es `ACCOUNTADMIN` también recibe 403. `GRANT CALLER USE AI FUNCTIONS ON ACCOUNT`
+no fue necesario.
+
+**Verificación de conectividad.** Confirmado el 2026-12-07 en la app de App Runtime: Cortex
+Analyst responde con el token del usuario una vez que están los permisos anteriores. Después
+de desplegar cualquiera de las dos variantes, abrir
+`/api/analyst/check` como `ANA_BOGOTA`: debe devolver `"ok": true`. Si reporta un
+error de red, el servicio necesita una external access integration; un 401 o 403
+apunta a `SNOWFLAKE.CORTEX_USER`, al `SELECT` sobre la vista semántica o a los
+caller grants.
+
+**Mapa (página de inicio).** La app abre con un mapa de las sucursales que el usuario puede ver
+(`DIM_BRANCH`, con la política de filas aplicada), dibujado sin tiles ni llamadas externas:
+contornos de países del paquete `world-atlas` proyectados en el servidor con `d3-geo`, y posiciones
+de sucursales tomadas de una tabla de 98 ciudades en `lib/geo.ts` (no de los datos). Medidas:
+depósitos, clientes, préstamos, presupuesto de ingresos y fuga. Al hacer clic en una sucursal se
+fija `?branch=` y todas las páginas se acotan a ella. Una vista previa con datos de muestra
+(`PREVIEW_FIXTURES=1`) permite revisar el diseño sin cuenta y se rechaza en Snowflake.
+
+**Rendimiento.** El marco de la página (barra lateral, encabezado, botón Ask) se envía
+antes de que corra cualquier consulta y cada sección llega después de un esqueleto;
+todos los bloques de una página comparten una sesión del usuario; los resultados se
+guardan en memoria por usuario (clave `user | role | página | alcance`) durante cinco
+minutos, con un botón Refresh, y la página de evidencia de acceso nunca se guarda en
+caché. Ver `executive_analyst/README.md`, Performance.
+
+**Segundo despliegue, para comparar.** El mismo código también se despliega como
+application service de Snowflake App Runtime,
+`PROD_ACME.GOLD.ACME_EXECUTIVE_ANALYST_SAR` (`executive_analyst/app.yml` y
+`setup_sar.sql`, desplegado con `snow app deploy`). La plataforma elige su
+cómputo, lo construye desde `app.yml` sin imagen e inyecta el token del usuario
+sin especificación. `executive_analyst/README.md` tiene la tabla comparativa
+(cómputo, build, despliegue, caller's rights, permiso de acceso, comportamiento
+en reposo, logs). Ambos exponen `/api/analyst/check`.
+
 ## 9. Orquestación
 
 | Trabajo | Mecanismo | Programación |
 |---|---|---|
 | Generación sintética | `CALL GOVERNANCE.UTILS.GEN_ACME_DATA(...)` | Manual, una vez |
+| Correcciones de datos | `sql/07b_data_fixes.sql` | Manual, una vez, cuando GOLD ya existe |
 | RAW a BRONZE | Grafo de tasks con streams | Cada 30 minutos (demo) |
 | Dynamic tables de SILVER | `TARGET_LAG = DOWNSTREAM`, movidas por GOLD | Bajo demanda |
 | Dynamic tables de GOLD | `TARGET_LAG = '1 hour'` | Continuo |
@@ -649,7 +863,8 @@ para la pestaña de evidencia.
 5. `04_silver_dynamic_tables.sql` - dynamic tables de SILVER (`DOWNSTREAM`).
 6. `05_gold_dynamic_tables.sql` - dimensiones, hechos, marts y tabla de features de GOLD (`1 hour`).
 7. `06_rls_and_policies.sql` - tags de RLS, tablas de mapeo, políticas de acceso a filas, asociación de los tags de agregación y join, y `VALIDATE_ACME_GOVERNANCE()`.
-8. `07_semantic_view_and_agent.sql` - vista semántica, servicio Cortex Search y agente.
+8. `07_semantic_views.sql` - las 46 vistas semánticas (ejecutado). El servicio Cortex Search y el agente son un script posterior.
+8b. `07b_data_fixes.sql` - la sección 0 descongela SILVER (cuerpos de las políticas de acceso a filas, resume), luego presupuestos reiniciados según el ritmo de cada sucursal, alertas AML y tickets atendidos, la ventana de fuga de 365 días (sentencias de `05`, sección 7 de `06` y `07` que se vuelven a ejecutar) y oficiales de ventas repartidos en todas las sucursales. Se ejecuta como `FR_DATA_ENGINEER` con el esquema definido (`USE SCHEMA PROD_ACME.SILVER` o `GOLD`): las sentencias de `04` y `05` no llevan esquema.
 9. `08_ml_churn.ipynb` - entrenamiento y scoring.
 10. Consumidores: `dashboards/`, `html_report/`, `streamlit/`, `sar/`. Para la
     app de gerentes de sucursal, ejecutar las secciones 1-4 de
@@ -657,6 +872,10 @@ para la pestaña de evidencia.
     desde ese directorio, y después las secciones 5-6.
 
 ## 11. Pendientes
+
+- Correcciones de datos encontradas el 2026-12-04, aplicadas por `07b_data_fixes.sql` (los scripts fuente ya las incluyen): los presupuestos cubrían 12 meses y eran entre 5 y 30 veces los ingresos de la sucursal, por lo que el cumplimiento marcaba entre 0.5 y 29 por ciento; alertas AML y tickets de 2021 seguían abiertos (el ticket abierto más antiguo, 862 días); la fuga era 55 por ciento porque los clientes transaccionan unas diez veces en seis años y la ventana era de 90 días (ahora 365 días, cerca de 22 por ciento); y edad, antigüedad y fuga se medían desde `CURRENT_DATE()`, por lo que se desplazaban con el tiempo (ahora desde el último día de transacciones).
+- Oficiales de ventas: solo 50 de 150 sucursales tenían (artefacto de módulo del generador); `07b_data_fixes.sql` sección 4 los reparte entre las sucursales de su propio país.
+- Conocido y se deja así: los ingresos por comisiones son cerca de 0.3 por ciento del total, así que el interés de préstamos domina la mezcla de ingresos; los ingresos casi se duplican año contra año porque la cartera crece durante el período de datos.
 
 - SILVER y GOLD usan dynamic tables en lugar de dbt (decidido el 2026-11-30): menos piezas móviles, sin paso de despliegue y mantenimiento incremental automático de los hechos de un millón de filas. Una versión con dbt de las mismas capas sería una demo aparte.
 - Las dimensiones son tipo 1 hasta que el generador produzca cambios en las filas de origen; SCD2 requeriría una dynamic table de incrementalización personalizada.

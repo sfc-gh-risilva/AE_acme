@@ -1,0 +1,50 @@
+# created-by: snowflake-apps-create; template=nextjs-template; skill-version=1.0.0
+version: 2
+runtime: node
+
+name: ACME_EXECUTIVE_ANALYST_SAR
+database: PROD_ACME
+schema: GOLD
+query_warehouse: WH_ACME_BI
+
+label: "ACME Executive Ledger"
+description: "Executive view of ACME Bank with Cortex Analyst on every page."
+icon: public/icon.svg
+
+# Compute is left to the account default so the comparison starts from what the
+# platform picks. To force a backend (fixed at first deploy, recreate to change):
+#   compute_resource: SERVERLESS
+#   compute_resource: MANAGED_COMPUTE_POOL
+# A pool of your own cannot be selected; use the container service for that.
+
+# Serverless only: the path Snowflake checks to decide the app is up. Other
+# compute ignores it. app/status/route.ts answers without doing any work.
+health_check: /status
+
+environment_variables:
+  - name: SNOWFLAKE_WAREHOUSE
+    value: WH_ACME_BI
+
+ignore:
+  - node_modules
+  - .next
+  - .git
+  - output
+  - ".env*"
+  - Dockerfile
+  - .dockerignore
+  - setup.sql
+
+install:
+  commands:
+    - ["npm", "ci", "--include=dev"]
+
+build:
+  commands:
+    - ["npm", "run", "build"]
+    - ["cp", "-r", ".next/static", ".next/standalone/.next/static"]
+    - ["cp", "-r", "public", ".next/standalone/public"]
+    - ["rm", "-rf", "node_modules"]
+
+run:
+  command: ["node", ".next/standalone/server.js"]

@@ -130,25 +130,41 @@ VALUES (CURRENT_USER(), 'CO', 'demo'),
 
   Database role names are relative: inside a policy they resolve against the
   database of the protected table.
+
+  The first clause names the refresh role explicitly. A dynamic table that
+  reads a protected table stays incremental only when the policy is
+  pass-through for its refresh role, and a policy that looks up a table is
+  only recognised as pass-through through an allow-listed function such as
+  IS_ROLE_IN_SESSION. IS_DATABASE_ROLE_IN_SESSION is not on that list, so
+  with the database role alone the lookup subquery stayed in the plan and
+  incremental refresh failed.
+
+  The mapping lookup is an uncorrelated IN (SELECT ...), not a correlated
+  EXISTS that mentions the policy column. A dynamic table that reads a
+  protected table inlines the policy into its own query, and a correlated
+  subquery makes that query impossible to refresh incrementally: SILVER
+  stopped refreshing on 2026-12-02 with "Change tracking is not supported on
+  queries with correlated subquery expressions" until the policies were
+  rewritten (07b_data_fixes.sql, section 0).
 -----------------------------------------------------------------------------*/
 
 CREATE OR REPLACE ROW ACCESS POLICY GOVERNANCE.POLICIES.RAP_BRANCH
 AS (BRANCH_ID NUMBER) RETURNS BOOLEAN ->
-    IS_DATABASE_ROLE_IN_SESSION('RL_PII_GEO_FULL_AR')
+    IS_ROLE_IN_SESSION('FR_DATA_ENGINEER')
+    OR IS_DATABASE_ROLE_IN_SESSION('RL_PII_GEO_FULL_AR')
     OR NOT IS_ROLE_IN_SESSION('FR_BRANCH_MANAGER')
-    OR EXISTS (
-        SELECT 1 FROM GOVERNANCE.POLICIES.RLS_BRANCH_ACCESS m
-        WHERE m.USER_NAME = CURRENT_USER()
-          AND m.ALLOWED_BRANCH_ID = BRANCH_ID);
-
+    OR BRANCH_ID IN (
+        SELECT m.ALLOWED_BRANCH_ID FROM GOVERNANCE.POLICIES.RLS_BRANCH_ACCESS m
+        WHERE m.USER_NAME = CURRENT_USER());
+SELECT * FROM GOVERNANCE.POLICIES.RLS_BRANCH_ACCESS;
 CREATE OR REPLACE ROW ACCESS POLICY GOVERNANCE.POLICIES.RAP_COUNTRY
 AS (COUNTRY_CODE VARCHAR) RETURNS BOOLEAN ->
-    IS_DATABASE_ROLE_IN_SESSION('RL_PII_GEO_FULL_AR')
+    IS_ROLE_IN_SESSION('FR_DATA_ENGINEER')
+    OR IS_DATABASE_ROLE_IN_SESSION('RL_PII_GEO_FULL_AR')
     OR NOT IS_ROLE_IN_SESSION('FR_COUNTRY_DIRECTOR')
-    OR EXISTS (
-        SELECT 1 FROM GOVERNANCE.POLICIES.RLS_COUNTRY_ACCESS m
-        WHERE m.USER_NAME = CURRENT_USER()
-          AND m.ALLOWED_COUNTRY_CODE = COUNTRY_CODE);
+    OR COUNTRY_CODE IN (
+        SELECT m.ALLOWED_COUNTRY_CODE FROM GOVERNANCE.POLICIES.RLS_COUNTRY_ACCESS m
+        WHERE m.USER_NAME = CURRENT_USER());
 
 
 /*-----------------------------------------------------------------------------

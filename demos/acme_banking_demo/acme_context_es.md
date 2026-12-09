@@ -204,11 +204,112 @@ El PAN de la tarjeta, los documentos de identidad y los números de pasaporte es
 |---|---|---|---|
 | Dashboards AI/BI | Ejecutivos, finanzas, ventas, marketing, riesgo | GOLD | Cinco dashboards: KPI ejecutivos, Finanzas y P&L, Pipeline de ventas, ROI de marketing, Riesgo y cumplimiento |
 | Informe HTML | Directorio, trimestral | GOLD (prerenderizado) | Archivo autocontenido con datos y gráficos embebidos |
-| App de Streamlit en Snowflake | Gerentes de sucursal | GOLD, con RLS aplicado | Selector de sucursal, lista de clientes, detalle de cuentas y transacciones. Se ejecuta con restricted caller's rights sobre un container runtime, de modo que la política de filas filtra según quien mira la app y no según su propietario |
+| App de Streamlit en Snowflake | Gerentes de sucursal y ejecutivos | Vistas semánticas y tablas de GOLD, con RLS aplicado | Vista ejecutiva con siete secciones: resumen ejecutivo (ingresos vs año anterior, saldos, KPIs de riesgo y servicio, hallazgos), crecimiento e ingresos, riesgo y cumplimiento, servicio y fuga, detalle de clientes, protección de datos (datos de clientes enmascarados, las políticas que lo hacen y una lectura bloqueada), evidencia de acceso. Selector de alcance para todas las sucursales visibles o una. Se ejecuta con restricted caller's rights sobre un container runtime, de modo que la política de filas filtra según quien mira la app y no según su propietario |
+| App Next.js en Snowpark Container Services (`executive_analyst/`) | Gerentes de sucursal y ejecutivos | Las mismas vistas semánticas y tablas, con RLS aplicado | Las mismas siete secciones con un panel Ask Cortex Analyst en cada página: preguntas en lenguaje natural respondidas con las vistas semánticas de esa página, mostrando el SQL. Corre en el mismo compute pool que la app de Streamlit, con los permisos del usuario en cada consulta y cada llamada a Analyst, de modo que filtros de filas y enmascaramiento aplican a las respuestas |
 | App SAR (Snowflake App Runtime) | Desarrolladores internos, socios | GOLD vía API REST | API de simulación de elegibilidad de préstamos y recomendación de productos |
 | Agente Cortex | Usuarios de negocio | Vista semántica sobre GOLD, Cortex Search sobre FAQs y reclamos | Preguntas y respuestas en lenguaje natural con consultas verificadas |
 | Modelo ML (Snowpark ML) | Ciencia de datos, marketing | Tabla de features | Score de fuga y score de impago, registrados en el model registry |
 | UDF y procedimiento de scoring | Sistemas operativos | Modelo y tabla de features | Scoring por lotes de clientes activos |
+
+### 6.1 Vistas semánticas
+
+46 vistas semánticas sobre GOLD permiten a usuarios de negocio preguntar en lenguaje natural (Cortex Analyst, Agente Cortex). Qué entrega cada una:
+
+**Referencia** (`REF_`)
+
+| Semantic view | Qué se obtiene |
+|---|---|
+| `SV_REF_PRODUCT_CATALOG` | Adopción de cada producto: cuentas, saldos, préstamos, tarjetas, contratos y spread promedio, por familia y categoría. |
+| `SV_REF_BRANCH_NETWORK` | Tamaño y salud de cada sucursal: clientes, depósitos, préstamos, relación préstamo/depósito, fuga, productividad del personal y presupuestos, por ciudad, país y región. |
+| `SV_REF_PRODUCT_ADOPTION_BY_GEO` | Dónde y cómo se usa cada producto: cantidad y volumen de transacciones por familia de producto, país, región, canal y mes. |
+| `SV_REF_FX_PRICING` | Precios de cambio de divisas: conversiones, volumen, spread aplicado e ingreso por spread por par de monedas, canal, país y mes, con variación MoM y YoY. |
+| `SV_REF_ORG_STRUCTURE` | Dotación por cargo, departamento, gerente, antigüedad y sucursal, con antigüedad promedio y tamaño de equipo. |
+
+**Clientes** (`CUS_`)
+
+| Semantic view | Qué se obtiene |
+|---|---|
+| `SV_CUS_CUSTOMER_360` | Cliente 360: clientes, depósitos, préstamos, productos, score crediticio, antigüedad y fuga por segmento, geografía y sucursal, más concentración de depósitos. |
+| `SV_CUS_CHURN` | Quién se fugó o está en riesgo, según comportamiento a 90 días, profundidad de productos, fricción de servicio y banda de crédito. |
+| `SV_CUS_SEGMENTATION` | Niveles de valor del cliente y penetración de venta cruzada (préstamo, tarjeta, moneda extranjera) por banda de ingreso, edad y geografía. |
+| `SV_CUS_CONSENT_PRIVACY` | Cobertura de consentimientos: clientes con y sin consentimiento activo por segmento, país e idioma. |
+| `SV_CUS_ACQUISITION` | Clientes nuevos por mes, trimestre y año por segmento, país y sucursal, con retención y crecimiento acumulado. |
+
+**Finanzas** (`FIN_`)
+
+| Semantic view | Qué se obtiene |
+|---|---|
+| `SV_FIN_PL` | Créditos, débitos y movimiento neto mensual del libro mayor por país, sucursal y cuenta, con MoM y YoY. Solo cuentas de depósitos, no es un estado de resultados completo. |
+| `SV_FIN_BRANCH_BUDGET` | Resultados de sucursal contra presupuesto: ingresos, bandas de cumplimiento, costo/ingreso presupuestado, depósitos, préstamos e indicadores de servicio. |
+| `SV_FIN_DAILY_KPIS` | KPIs diarios del banco: flujos, mezcla de ingresos, gasto con tarjeta, divisas, cobros de préstamos y pagos atrasados, con MoM y YoY. |
+| `SV_FIN_TRANSACTIONS` | Entradas, salidas y mezcla de canales de las transacciones por categoría, moneda, familia de producto, segmento y geografía. |
+| `SV_FIN_GL_DETAIL` | Vista de contraloría del libro mayor: asientos por cuenta, tipo, lado, moneda, mes y sucursal, con verificación de balance y detección de variaciones. |
+
+**Créditos** (`LND_`)
+
+| Semantic view | Qué se obtiene |
+|---|---|
+| `SV_LND_PORTFOLIO` | Cartera de préstamos por segmento, banda de crédito y geografía: deudores, saldo, exposición morosa y relación préstamo/depósito. |
+| `SV_LND_REPAYMENT` | Comportamiento de pago: capital e intereses pagados, pagos a tiempo y atrasados, tramos de mora y días de atraso. |
+| `SV_LND_ASSET_QUALITY` | Calidad de activos por mes de originación, país y sucursal: originaciones, saldo, exposición morosa y ratio NPL (vista por cosecha). |
+| `SV_LND_PRODUCT_PROFITABILITY` | Desempeño de productos de crédito: intereses y capital recibidos, participación de intereses, tasa de atraso y adopción por producto, segmento y geografía. |
+| `SV_LND_CUSTOMER_EXPOSURE` | Exposición de deudores y prioridad de cobranza: préstamos, préstamos morosos, depósitos e historial de atrasos por cliente. |
+
+**Tarjetas** (`CRD_`)
+
+| Semantic view | Qué se obtiene |
+|---|---|
+| `SV_CRD_SPEND` | Gasto con tarjeta por tipo, red, categoría de comercio, estado, país y mes, con tasa de aprobación y ticket promedio. |
+| `SV_CRD_DISPUTES` | Disputas de tarjeta: tasa de disputa, valor disputado, motivos, resultados y tiempo de resolución. |
+| `SV_CRD_MERCHANT` | Análisis de comercios y categorías: gasto, tickets, clientes, participación del gasto y tasa de disputa. |
+| `SV_CRD_PORTFOLIO` | Penetración de tarjetas, tarjetas por titular y actividad a 90 días por segmento, banda de crédito y geografía. |
+| `SV_CRD_COUNTRY_TRENDS` | Tendencias de tarjetas por país y mes: gasto, transacciones, disputas, ticket y participación del total, con MoM y YoY. |
+
+**Ventas** (`SLS_`)
+
+| Semantic view | Qué se obtiene |
+|---|---|
+| `SV_SLS_PIPELINE` | Pipeline, pipeline ponderado, ganadas, perdidas, tasa de cierre y tamaño de negocio por mes de cierre, familia de producto, origen del lead y geografía. |
+| `SV_SLS_REP_PERFORMANCE` | Resultados de ejecutivos contra meta: monto ganado, bandas de cumplimiento, tasa de cierre y pipeline abierto por empleado, gerente y sucursal. |
+| `SV_SLS_LEAD_FUNNEL` | Embudo de lead a venta: oportunidades por etapa, ganadas, perdidas, conversión y ciclo de venta por origen, producto y mes. |
+| `SV_SLS_PRODUCT_WINS` | Negocio ganado por producto: monto firmado, contratos, negocio promedio y participación por familia, producto, mes y geografía. |
+| `SV_SLS_BRANCH_SALES` | Comparación de ventas por sucursal: pipeline, ganadas y tasa de cierre junto al tamaño, personal y clientes de la sucursal. |
+
+**Marketing** (`MKT_`)
+
+| Semantic view | Qué se obtiene |
+|---|---|
+| `SV_MKT_CAMPAIGN_ROI` | Embudo y ROI de campañas: impresiones, clics, conversiones, ingresos, CTR y tasa de conversión. Presupuesto y ROI solo son correctos agrupando por campaign_id. |
+| `SV_MKT_FUNNEL` | Embudo de marketing a nivel de evento por campaña, canal, segmento, país y mes, incluyendo alcance. |
+| `SV_MKT_CHANNEL_MIX` | Mezcla y eficiencia de canales: participación de conversiones e ingresos por canal, con ingreso por conversión por región y mes. |
+| `SV_MKT_LEAD_ATTRIBUTION` | Atribución de campaña a ventas: oportunidades, ganadas y monto firmado por id de campaña, origen del lead y familia de producto. |
+| `SV_MKT_SEGMENT_RESPONSE` | Quién responde a las campañas: clics, conversiones e ingresos por segmento, banda de crédito y edad, sin exponer ids de cliente. |
+
+**Riesgo y cumplimiento** (`RSK_`)
+
+| Semantic view | Qué se obtiene |
+|---|---|
+| `SV_RSK_AML_ALERTS` | Alertas AML por regla, estado, banda de score, canal y geografía: volumen, alertas abiertas, SAR presentados, falsos positivos y valor disparador. |
+| `SV_RSK_COMPLIANCE_MART` | Posición mensual de cumplimiento por país y sucursal: alertas AML, SAR, reclamos, escalamientos y revisiones KYC y fallas, con MoM y YoY. |
+| `SV_RSK_CREDIT_RISK` | Riesgo de crédito por banda, segmento y geografía: tasa de incumplimiento, exposición de clientes en default, atrasos de pago y score crediticio. |
+| `SV_RSK_HIGH_RISK_CUSTOMERS` | Clientes detrás de alertas AML: cantidad de alertas, SAR y valor disparador junto al perfil del cliente. Los nombres requieren acceso PII sin enmascarar. |
+| `SV_RSK_ALERT_OPERATIONS` | Operación de alertas AML: antigüedad del backlog, alertas abiertas más antiguas, ingreso por mes y conversión a SAR por regla y sucursal. |
+
+**Soporte al cliente** (`SUP_`)
+
+| Semantic view | Qué se obtiene |
+|---|---|
+| `SV_SUP_TICKETS` | Tickets de soporte por canal, prioridad, tema, segmento y geografía: volúmenes, tickets abiertos, tiempo de atención y clientes atendidos. |
+| `SV_SUP_SLA` | Cumplimiento de SLA: tasa de cumplimiento, incumplimientos y tiempo de atención por prioridad, canal, sucursal, país y mes. |
+| `SV_SUP_BACKLOG` | Backlog de soporte abierto y su antigüedad por prioridad, canal y sucursal. |
+| `SV_SUP_CUSTOMER_EXPERIENCE` | ¿El mal servicio se relaciona con la fuga? Tasa de fuga por cantidad de tickets, incumplimientos de SLA y reclamos por cliente. |
+| `SV_SUP_CHANNEL_EFFICIENCY` | Eficiencia de canales de soporte: participación de tickets, tiempo de atención y tasa de SLA por canal, región y mes. |
+
+**Ejecutivo**
+
+| Semantic view | Qué se obtiene |
+|---|---|
+| `SV_EXEC_BANK_360` | Vista ejecutiva del banco: ingresos, flujos, saldos, cumplimiento de presupuesto, fuga, ratio NPL y cumplimiento normativo por mes, país, región y sucursal. |
 
 ## 7. Glosario
 

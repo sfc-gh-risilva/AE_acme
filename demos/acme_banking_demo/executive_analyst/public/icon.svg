@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="ACME Executive Ledger">
+  <rect width="64" height="64" rx="12" fill="#0f2a20"/>
+  <path d="M14 46h36" stroke="#d8b26a" stroke-width="3" stroke-linecap="round"/>
+  <path d="M18 40V28M28 40V20M38 40V32M48 40V14" stroke="#efe6d0" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="48" cy="14" r="3.5" fill="#d8b26a"/>
+</svg>

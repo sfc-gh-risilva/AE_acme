@@ -186,7 +186,7 @@ CREATE TABLE IF NOT EXISTS FIN_BUDGETS (
     REVENUE_BUDGET_USD  NUMBER(18,2),
     OPEX_BUDGET_USD     NUMBER(18,2),
     PRIMARY KEY (BRANCH_ID, PERIOD)
-) COMMENT = 'Monthly budget per branch for the last 12 months, in USD';
+) COMMENT = 'Monthly budget per branch in USD; reset from the branch run rate by 07b_data_fixes.sql';
 
 
 /*-----------------------------------------------------------------------------

@@ -27,8 +27,9 @@
     tables run FULL by design. They are the small ones (150 branches, 2,000
     employees, 100,000 customers); the million-row facts stay incremental
     because they read SILVER, which is free of such expressions.
-    In FEAT_CUSTOMER_FEATURES, CURRENT_DATE() appears only in WHERE filters
-    for the 90-day windows, which incremental refresh does support.
+    The customer-level "as of" columns anchor on the last transaction day of
+    the data set, not on CURRENT_DATE(), so churn and the 90-day windows in
+    FEAT_CUSTOMER_FEATURES do not drift as the demo ages.
   - Naming follows technical_info.md section 1: DIM_, FCT_, MART_, FEAT_.
     DIM_CUSTOMER and FEAT_CUSTOMER_FEATURES must keep these exact names: the
     join policy in 06_rls_and_policies.sql and the ML notebook in step 9
@@ -90,7 +91,11 @@ activity AS (
 consent AS (
     SELECT CUSTOMER_ID, COUNT_IF(IS_CURRENT) AS ACTIVE_CONSENTS
     FROM PROD_ACME.SILVER.INT_CONSENT
-    GROUP BY CUSTOMER_ID)
+    GROUP BY CUSTOMER_ID),
+-- Reference date of the data set: its last transaction day. Anchoring on it
+-- instead of CURRENT_DATE() keeps age, tenure and churn stable as the demo ages.
+ref_date AS (
+    SELECT MAX(LAST_TRANSACTION_DATE) AS AS_OF_DATE FROM activity)
 SELECT c.CUSTOMER_ID,
        c.CUSTOMER_TYPE,
        c.SEGMENT,
@@ -100,13 +105,13 @@ SELECT c.CUSTOMER_ID,
        c.EMAIL,
        c.PHONE,
        c.BIRTH_DATE,
-       DATEDIFF(year, c.BIRTH_DATE, CURRENT_DATE()) AS AGE_YEARS,
+       DATEDIFF(year, c.BIRTH_DATE, ref_date.AS_OF_DATE) AS AGE_YEARS,
        c.ANNUAL_INCOME,
        c.LANGUAGE,
        c.CITY,
        c.POSTAL_CODE,
        c.ONBOARDING_DATE,
-       DATEDIFF(month, c.ONBOARDING_DATE, CURRENT_DATE()) AS TENURE_MONTHS,
+       DATEDIFF(month, c.ONBOARDING_DATE, ref_date.AS_OF_DATE) AS TENURE_MONTHS,
        c.CUSTOMER_STATUS,
        c.CREDIT_SCORE,
        c.CREDIT_BAND,
@@ -122,10 +127,12 @@ SELECT c.CUSTOMER_ID,
        COALESCE(cs.ACTIVE_CONSENTS, 0)       AS ACTIVE_CONSENTS,
        av.LAST_TRANSACTION_DATE,
        COALESCE(av.TRANSACTIONS_COUNT, 0)    AS TRANSACTIONS_COUNT,
-       DATEDIFF(day, av.LAST_TRANSACTION_DATE, CURRENT_DATE()) AS DAYS_SINCE_LAST_TRANSACTION,
-       -- Churned: closed, or no transaction in the last 90 days
+       DATEDIFF(day, av.LAST_TRANSACTION_DATE, ref_date.AS_OF_DATE) AS DAYS_SINCE_LAST_TRANSACTION,
+       -- Churned: closed, or no transaction in the last 365 days. Customers in
+       -- this data set transact about ten times in six years, so a 90-day
+       -- window would flag more than half of them.
        c.CUSTOMER_STATUS = 'CLOSED'
-           OR COALESCE(DATEDIFF(day, av.LAST_TRANSACTION_DATE, CURRENT_DATE()), 9999) > 90
+           OR COALESCE(DATEDIFF(day, av.LAST_TRANSACTION_DATE, ref_date.AS_OF_DATE), 9999) > 365
            AS IS_CHURNED,
        c.BRANCH_ID,
        c.BRANCH_NAME,
@@ -133,6 +140,7 @@ SELECT c.CUSTOMER_ID,
        c.COUNTRY_NAME,
        c.REGION
 FROM PROD_ACME.SILVER.INT_CUSTOMERS c
+CROSS JOIN ref_date
 LEFT JOIN acct ac ON ac.CUSTOMER_ID = c.CUSTOMER_ID
 LEFT JOIN loan l ON l.CUSTOMER_ID = c.CUSTOMER_ID
 LEFT JOIN card k ON k.CUSTOMER_ID = c.CUSTOMER_ID
@@ -704,7 +712,7 @@ WITH tx90 AS (
            COUNT(DISTINCT CHANNEL) AS CHANNELS_USED_90D,
            COUNT(DISTINCT TRANSACTION_DATE) AS ACTIVE_DAYS_90D
     FROM FCT_TRANSACTIONS
-    WHERE TRANSACTION_DATE >= DATEADD(day, -90, CURRENT_DATE())
+    WHERE TRANSACTION_DATE >= DATEADD(day, -90, (SELECT MAX(TRANSACTION_DATE) FROM FCT_TRANSACTIONS))
     GROUP BY CUSTOMER_ID),
 card90 AS (
     SELECT CUSTOMER_ID,
@@ -712,7 +720,7 @@ card90 AS (
            SUM(AMOUNT_USD) AS CARD_SPEND_90D_USD,
            COUNT_IF(IS_DISPUTED) AS DISPUTES_90D
     FROM FCT_CARD_TRANSACTIONS
-    WHERE TXN_DATE >= DATEADD(day, -90, CURRENT_DATE())
+    WHERE TXN_DATE >= DATEADD(day, -90, (SELECT MAX(TRANSACTION_DATE) FROM FCT_TRANSACTIONS))
     GROUP BY CUSTOMER_ID),
 pay AS (
     SELECT CUSTOMER_ID,

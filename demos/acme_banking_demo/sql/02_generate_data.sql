@@ -317,12 +317,14 @@ def main(session, p_seed, p_start_date, p_end_date, p_scale):
         SELECT e.N, b.BRANCH_ID, IFF(e.N <= {NB}, NULL, b.BRANCH_ID), fn.NAME, ln.NAME,
                LOWER(fn.NAME || '.' || ln.NAME || e.N || '@acmebank.example'),
                CASE WHEN e.N <= {NB} THEN 'Branch Manager'
-                    WHEN MOD(e.N, 9) = 0 THEN 'Sales Officer'
+                    -- The second employee of every branch is a Sales Officer; a modulo on its own
+                    -- reaches only 50 of 150 branches because 9 and 150 share a factor of 3.
+                    WHEN e.N BETWEEN {NB} + 1 AND 2 * {NB} OR MOD(e.N, 9) = 0 THEN 'Sales Officer'
                     WHEN MOD(e.N, 5) = 0 THEN 'Relationship Manager'
                     WHEN MOD(e.N, 3) = 0 THEN 'Teller'
                     ELSE 'Customer Advisor' END,
                CASE WHEN e.N <= {NB} THEN 'Branch Management'
-                    WHEN MOD(e.N, 9) = 0 THEN 'Sales'
+                    WHEN e.N BETWEEN {NB} + 1 AND 2 * {NB} OR MOD(e.N, 9) = 0 THEN 'Sales'
                     WHEN MOD(e.N, 5) = 0 THEN 'Private Banking'
                     ELSE 'Retail Banking' END,
                DATEADD(day, {ri('hire', 'e.N', 365 * 9)}, DATE '2012-01-01')
@@ -836,17 +838,25 @@ def main(session, p_seed, p_start_date, p_end_date, p_scale):
         INSERT INTO {R}.RSK_AML_ALERTS (ALERT_ID, CUSTOMER_ID, TRANSACTION_ID, RULE_CODE, SCORE, STATUS, CREATED_DATE)
         WITH a AS (
             SELECT g.N AS ALERT_ID, IFF({rf('amt', 'g.N')} < 0.7, {ri('amx', 'g.N', NTX, 1)}, NULL) AS TXN
-            FROM {gen(NAML)} g)
-        SELECT a.ALERT_ID, COALESCE(ac.CUSTOMER_ID, {ri('amc', 'a.ALERT_ID', NC, 1)}), a.TXN,
-               {choice('amr', 'a.ALERT_ID', [('STRUCTURING', 25), ('HIGH_VALUE', 25), ('RAPID_MOVEMENT', 20), ('GEO_RISK', 15), ('SANCTIONS_SCREEN', 15)])},
-               ROUND(40 + 60 * {rf('ams', 'a.ALERT_ID')}, 2),
-               {choice('amst', 'a.ALERT_ID', [('OPEN', 30), ('UNDER_REVIEW', 25), ('CLOSED_FALSE_POSITIVE', 35), ('SAR_FILED', 10)])},
-               IFF(t.TRANSACTION_ID IS NOT NULL,
-                   LEAST(DATEADD(day, {ri('amd', 'a.ALERT_ID', 4)}, t.TRANSACTION_TS::DATE), {ED}),
-                   DATEADD(day, {ri('amg', 'a.ALERT_ID', span + 1)}, {SD}))
-        FROM a
-        LEFT JOIN {R}.FIN_TRANSACTIONS t ON t.TRANSACTION_ID = a.TXN
-        LEFT JOIN {R}.FIN_ACCOUNTS ac ON ac.ACCOUNT_ID = t.ACCOUNT_ID""")
+            FROM {gen(NAML)} g),
+        s AS (
+            SELECT a.ALERT_ID, COALESCE(ac.CUSTOMER_ID, {ri('amc', 'a.ALERT_ID', NC, 1)}) AS CUSTOMER_ID, a.TXN,
+                   {choice('amr', 'a.ALERT_ID', [('STRUCTURING', 25), ('HIGH_VALUE', 25), ('RAPID_MOVEMENT', 20), ('GEO_RISK', 15), ('SANCTIONS_SCREEN', 15)])} AS RULE_CODE,
+                   ROUND(40 + 60 * {rf('ams', 'a.ALERT_ID')}, 2) AS SCORE,
+                   {choice('amst', 'a.ALERT_ID', [('OPEN', 30), ('UNDER_REVIEW', 25), ('CLOSED_FALSE_POSITIVE', 35), ('SAR_FILED', 10)])} AS STATUS,
+                   IFF(t.TRANSACTION_ID IS NOT NULL,
+                       LEAST(DATEADD(day, {ri('amd', 'a.ALERT_ID', 4)}, t.TRANSACTION_TS::DATE), {ED}),
+                       DATEADD(day, {ri('amg', 'a.ALERT_ID', span + 1)}, {SD})) AS CREATED_DATE
+            FROM a
+            LEFT JOIN {R}.FIN_TRANSACTIONS t ON t.TRANSACTION_ID = a.TXN
+            LEFT JOIN {R}.FIN_ACCOUNTS ac ON ac.ACCOUNT_ID = t.ACCOUNT_ID)
+        -- Alerts older than 90 days are worked down: only recent ones keep an
+        -- OPEN or UNDER_REVIEW status, so the backlog has a realistic age.
+        SELECT s.ALERT_ID, s.CUSTOMER_ID, s.TXN, s.RULE_CODE, s.SCORE,
+               IFF(s.STATUS IN ('OPEN', 'UNDER_REVIEW') AND s.CREATED_DATE < DATEADD(day, -90, {ED}),
+                   IFF({rf('amz', 's.ALERT_ID')} < 0.92, 'CLOSED_FALSE_POSITIVE', 'SAR_FILED'), s.STATUS),
+               s.CREATED_DATE
+        FROM s""")
 
         complaint_cat = [('CARD', 20), ('FEES', 20), ('LOAN', 15), ('SERVICE', 20), ('FRAUD', 10), ('DIGITAL', 15)]
         desc_cases = " ".join(
@@ -884,9 +894,10 @@ def main(session, p_seed, p_start_date, p_end_date, p_scale):
         SELECT r.TICKET_ID, r.CUSTOMER_ID, r.CHANNEL, r.PRIORITY,
                CASE {ri('tkj', 'r.TICKET_ID', len(TICKET_SUBJECTS))} {subj} END,
                r.OPENED_TS,
-               IFF({rf('tkx', 'r.TICKET_ID')} < 0.93,
+               -- Tickets older than 30 days are always closed; only recent ones can stay open.
+               IFF({rf('tkx', 'r.TICKET_ID')} < IFF(r.OPENED_TS < DATEADD(day, -30, {ED}), 1.01, 0.8),
                    DATEADD(minute, 10 + {ri('tkm', 'r.TICKET_ID', 'ROUND(r.SLA_MIN * 1.2)')}, r.OPENED_TS), NULL),
-               IFF({rf('tkx', 'r.TICKET_ID')} < 0.93,
+               IFF({rf('tkx', 'r.TICKET_ID')} < IFF(r.OPENED_TS < DATEADD(day, -30, {ED}), 1.01, 0.8),
                    10 + {ri('tkm', 'r.TICKET_ID', 'ROUND(r.SLA_MIN * 1.2)')} <= r.SLA_MIN, NULL)
         FROM r""")
 

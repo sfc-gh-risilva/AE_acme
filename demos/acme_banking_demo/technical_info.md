@@ -22,6 +22,7 @@ PROD_ACME.RAW ──stream+task──▶ PROD_ACME.BRONZE ──DT──▶ PROD
 | Bronze | `BRONZE` | Upper-case column names, typed columns, `_LOADED_AT`, `_SOURCE_BATCH`, UTC timestamps, `*_USD` amounts | Tables, fed by streams and tasks |
 | Silver | `SILVER` | Joins, cleansing, derived business rules | Dynamic tables, `TARGET_LAG = DOWNSTREAM` |
 | Gold | `GOLD` | Facts, dimensions, marts, KPIs, feature table | Dynamic tables, `TARGET_LAG = '1 hour'` |
+| Semantic | `GOLD` | 46 native semantic views `SV_<AREA>_<TOPIC>` over the GOLD tables (section 7) | `CREATE SEMANTIC VIEW`, `sql/07_semantic_views.sql` |
 | Governance | `GOVERNANCE` | Policies, tags, RLS mapping, procedures | SQL scripts, owned by `SYSADMIN` |
 
 Naming:
@@ -70,7 +71,7 @@ Row counts are targets. "RAW" holds the original shape, and "BRONZE" adds the st
 | `FIN_TRANSACTIONS` | ~1,000,000 | `TRANSACTION_ID` | FK `ACCOUNT_ID`. Signed amount, currency, channel, category. |
 | `FIN_GL_ENTRIES` | ~1,000,000 | `GL_ENTRY_ID` | FK `ACCOUNT_CODE` to chart of accounts; reconciled daily to FIN_TRANSACTIONS. |
 | `FIN_FX_CONVERSIONS` | ~200,000 | `CONVERSION_ID` | Currency exchange product. FK `CUSTOMER_ID`, `FROM_ACCOUNT_ID`, `TO_ACCOUNT_ID`, `PRODUCT_ID`. Columns: `FROM_CURRENCY`, `TO_CURRENCY`, `FROM_AMOUNT`, `TO_AMOUNT`, `RATE_APPLIED`, `SPREAD_BPS`, `CONVERSION_TS`, `CHANNEL`. Covers all 90 directional pairs among the 10 currencies; each conversion posts two rows in FIN_TRANSACTIONS (debit and credit). |
-| `FIN_BUDGETS` | ~1,800 | `(BRANCH_ID, PERIOD)` | Monthly revenue and opex budget per branch for the last 12 months, in USD. |
+| `FIN_BUDGETS` | ~10,500 | `(BRANCH_ID, PERIOD)` | Monthly revenue and opex budget per branch in USD. Reset to the branch run rate by `07b_data_fixes.sql`. |
 
 ### 3.3 Lending
 
@@ -191,8 +192,8 @@ SILVER and GOLD are built entirely with dynamic tables, so there is no transform
 - **Lag strategy.** GOLD is the last layer, and nothing downstream of it is a dynamic table, so the GOLD lags are what drive the graph. SILVER is `DOWNSTREAM` and refreshes only when GOLD needs it. A `DOWNSTREAM` table with no downstream consumer never refreshes and Snowflake issues no warning, which is why GOLD does not use `DOWNSTREAM`.
 - `refresh_mode_reason` in `INFORMATION_SCHEMA.DYNAMIC_TABLES` explains the mode Snowflake resolved for each table.
 - **`REFRESH_MODE` is explicit, not `AUTO`.** `AUTO` resolves to FULL in cases incremental refresh does support, silently. SILVER and the GOLD facts are `INCREMENTAL`; the GOLD dimensions that derive "as of today" values, the marts and the feature table stay `AUTO`. As deployed, `AUTO` resolved to FULL for most of them and to ADAPTIVE for `MART_FINANCE_PL` and `MART_SALES_PIPELINE`, which Snowflake maintains incrementally but reinitialises when a cycle's changes are large. Either is fine because these are the small tables. Setting it explicitly also fails fast: an unsupported definition raises an error at `CREATE` instead of degrading quietly.
-- **Determinism decides the refresh mode.** Incremental refresh needs deterministic expressions in the SELECT list; `CURRENT_DATE` and `CURRENT_TIMESTAMP` are only supported inside `WHERE`, `HAVING` and `QUALIFY`. A single such column makes a table FULL, and a FULL dynamic table exposes no change tracking, so every table downstream of it is forced to FULL too. SILVER therefore contains no `CURRENT_DATE()` at all and stays incremental, which matters because it holds the million-row tables. The "as of today" columns (`AGE_YEARS`, `TENURE_MONTHS`, `YEARS_OPEN`, `DAYS_SINCE_LAST_TRANSACTION`, `IS_CHURNED`) are derived in the GOLD dimensions, which run FULL by design and are small. `IS_NON_PERFORMING` reads the loan status the generator already set, instead of recomputing arrears against today.
-- **Attaching the row access policies does not cost incremental refresh.** Verified on 2026-12-02: with `RLS_BRANCH_SCOPE` and `RLS_COUNTRY_SCOPE` set on both schemas, all 19 SILVER tables and the 9 GOLD facts stayed `INCREMENTAL` (29 incremental, 8 FULL by design, 2 ADAPTIVE). The policies read a mapping table, which can block incremental refresh, but they short-circuit to TRUE for `FR_DATA_ENGINEER` so Snowflake treats them as pass-through for the refresh role.
+- **Determinism decides the refresh mode.** Incremental refresh needs deterministic expressions in the SELECT list; `CURRENT_DATE` and `CURRENT_TIMESTAMP` are only supported inside `WHERE`, `HAVING` and `QUALIFY`. A single such column makes a table FULL, and a FULL dynamic table exposes no change tracking, so every table downstream of it is forced to FULL too. SILVER therefore contains no `CURRENT_DATE()` at all and stays incremental, which matters because it holds the million-row tables. The "as of" columns (`AGE_YEARS`, `TENURE_MONTHS`, `DAYS_SINCE_LAST_TRANSACTION`, `IS_CHURNED`) are derived in the GOLD dimensions, which run FULL by design and are small. Since 2026-12-04 they are measured from the last transaction day of the data set (the `ref_date` CTE in `DIM_CUSTOMER`, and the 90-day windows of `FEAT_CUSTOMER_FEATURES`), not from `CURRENT_DATE()`, so churn does not drift as the demo ages; `YEARS_OPEN` and employee tenure still use `CURRENT_DATE()`. A customer is churned when closed or inactive for 365 days (about 22 percent; the original 90-day window flagged 55 percent because customers transact about ten times in six years), and at risk at 180 to 365 days. `IS_NON_PERFORMING` reads the loan status the generator already set, instead of recomputing arrears against today.
+- **Row access policies and incremental refresh.** A dynamic table that reads a policy-protected table inlines the policy into its own query. Policies that look up a table (here the RLS mapping tables) keep that query incremental only when they are pass-through for the refresh role, and Snowflake recognises that through allow-listed functions such as `IS_ROLE_IN_SESSION`, not through `IS_DATABASE_ROLE_IN_SESSION`. Incident of 2026-12-02: with a correlated `EXISTS` lookup and only the database-role bypass, `INT_CUSTOMERS` and `INT_EMPLOYEES` failed (`Change tracking is not supported on queries with correlated subquery expressions`), the other 17 SILVER tables were auto-suspended and SILVER stayed frozen until 2026-12-04. The policies now start with `IS_ROLE_IN_SESSION('FR_DATA_ENGINEER')`, the refresh role, and use an uncorrelated `IN (SELECT ...)` lookup. Verified on 2026-12-04: all 19 SILVER tables are `INCREMENTAL` and active, with the 9 GOLD facts and `DIM_PRODUCT` also incremental (29 incremental, 8 FULL by design, 2 ADAPTIVE). After changing a policy, check `DYNAMIC_TABLE_REFRESH_HISTORY` with `ERROR_ONLY => TRUE`: `refresh_mode` stays `INCREMENTAL` on a table that can no longer refresh.
 - **Four GOLD tables are terminal and nothing downstream consumes them:** `DIM_PRODUCT`, `DIM_EMPLOYEE`, and the marts. They refresh on their own 1-hour lag, so they fill by themselves, but a manual full build must refresh them explicitly or they stay empty. `DIM_PRODUCT` also feeds nothing, so `SILVER.INT_CONTRACTS` (its only upstream that no other table reads) stays empty until `DIM_PRODUCT` refreshes.
 - **Geography on every table.** Each SILVER and GOLD table carries `BRANCH_ID` and `COUNTRY_CODE` so the tag-based row access policies resolve (section 6.4). `DIM_PRODUCT` is the one exception, since a product has no geography; validation check 8 exempts it.
 - **Dimensions are type-1.** The generator truncates and reloads rather than updating rows, so there is no change history to build versions from. SCD2 would be possible with a custom-incrementalization dynamic table (`REFRESH USING (MERGE INTO SELF ...)`) once the source produces changes.
@@ -230,16 +231,18 @@ Grants:
 
 | Functional role | Database roles |
 |---|---|
-| `FR_RISK_COMPLIANCE` | `RL_DB_DDM_FULL_AR`, `RL_DB_RO_AR` |
-| `FR_CFO_FINANCE` | `RL_DB_PART_AR`, `RL_DB_RO_AR` |
-| `FR_BRANCH_MANAGER` | `RL_DB_PART_AR`, `RL_DB_RO_AR` (rows limited by `RLS_BRANCH_SCOPE`) |
-| `FR_COUNTRY_DIRECTOR` | `RL_DB_PART_AR`, `RL_DB_RO_AR` (rows limited by `RLS_COUNTRY_SCOPE`) |
-| `FR_SALES_MANAGER` | `RL_DB_PART_AR`, `RL_DB_RO_AR` |
-| `FR_MARKETING_ANALYST` | `RL_DB_RO_AR` (no PII tags granted) |
-| `FR_CUSTOMER_SERVICE_JUNIOR` | `RL_DB_RO_AR` on GOLD only |
-| `FR_DATA_SCIENTIST` | `RL_DB_RO_AR` on SILVER and GOLD |
-| `FR_APP_CONSUMER` | `RL_DB_RO_AR` on GOLD only |
-| `FR_DATA_ENGINEER` | `RL_DB_RW_AR`, `RL_DB_DDM_FULL_AR` (needed for loads) |
+| `FR_RISK_COMPLIANCE` | `RL_DB_DDM_FULL_AR`, `RL_DB_RO_AR`, `RL_PII_GEO_FULL_AR` |
+| `FR_CFO_FINANCE` | `RL_DB_PART_AR`, `RL_SC_GOLD_RO_AR` |
+| `FR_BRANCH_MANAGER` | `RL_DB_PART_AR`, `RL_SC_GOLD_RO_AR`, `RL_SC_SILVER_RO_AR` (rows limited by `RLS_BRANCH_SCOPE`) |
+| `FR_COUNTRY_DIRECTOR` | `RL_DB_PART_AR`, `RL_SC_GOLD_RO_AR`, `RL_SC_SILVER_RO_AR` (rows limited by `RLS_COUNTRY_SCOPE`) |
+| `FR_SALES_MANAGER` | `RL_DB_PART_AR`, `RL_SC_GOLD_RO_AR` |
+| `FR_MARKETING_ANALYST` | `RL_SC_GOLD_RO_AR` (no PII roles: masked values) |
+| `FR_CUSTOMER_SERVICE_JUNIOR` | `RL_SC_GOLD_RO_AR` |
+| `FR_DATA_SCIENTIST` | `RL_SC_GOLD_RO_AR`, `RL_SC_SILVER_RO_AR`, `RL_SC_ML_RW_AR` |
+| `FR_APP_CONSUMER` | `RL_SC_GOLD_RO_AR` |
+| `FR_DATA_ENGINEER` | `RL_DB_RW_AR`, `RL_DB_DDM_FULL_AR` (needed for loads), `RL_PII_GEO_FULL_AR` (granted in `06`) |
+
+Grants verified on 2026-12-04 from `SNOWFLAKE.ACCOUNT_USAGE.GRANTS_TO_ROLES`. Reads of SILVER and GOLD come from the schema roles `RL_SC_<SCHEMA>_RO_AR`, not from `RL_DB_RO_AR`; only `FR_RISK_COMPLIANCE` reads the whole database.
 
 PII full and partial roles are granted per category as well, using `RL_PII_<CATEGORY>_FULL_AR` or `RL_PII_<CATEGORY>_PART_AR`, so a role can see identifiers but not names.
 
@@ -335,7 +338,8 @@ RLS uses [tag-based row access policies](https://docs.snowflake.com/en/user-guid
 **Policy logic**
 
 - Sessions with `RL_PII_GEO_FULL_AR` see all rows. That database role exists for this purpose: row scope is a separate concern from column masking, so the policies do not test `RL_DB_DDM_FULL_AR` (which governs PII visibility) or `RL_DB_RW_AR` (write access). Testing the masking role here would mean granting unmasked PII silently also lifts the row filter. It is granted to `FR_RISK_COMPLIANCE` and `FR_DATA_ENGINEER`.
-- Roles that hold neither `FR_BRANCH_MANAGER` nor `FR_COUNTRY_DIRECTOR` are unfiltered through the `NOT IS_ROLE_IN_SESSION(...)` clause, which is also what lets the dynamic table refreshes read every row.
+- The refresh role is named first: `IS_ROLE_IN_SESSION('FR_DATA_ENGINEER')` makes the policy pass-through for the dynamic table refreshes, which is what keeps SILVER and the GOLD facts incremental (section 5.2). Keep that clause first and keep it on an allow-listed function.
+- Roles that hold neither `FR_BRANCH_MANAGER` nor `FR_COUNTRY_DIRECTOR` are unfiltered through the `NOT IS_ROLE_IN_SESSION(...)` clause.
 - `FR_BRANCH_MANAGER` sees only the rows whose `BRANCH_ID` is mapped to the current user in `RLS_BRANCH_ACCESS`. A branch manager with no mapping sees no rows.
 - `FR_COUNTRY_DIRECTOR` sees only the rows whose `COUNTRY_CODE` is mapped to the current user in `RLS_COUNTRY_ACCESS`. A director with no mapping sees no rows.
 - Other functional roles (CFO, sales, marketing, data science, app consumer) are not row-restricted; they are limited by masking, projection, aggregation and join policies instead.
@@ -347,22 +351,22 @@ CREATE TAG IF NOT EXISTS GOVERNANCE.TAGS.RLS_COUNTRY_SCOPE;
 
 CREATE OR REPLACE ROW ACCESS POLICY GOVERNANCE.POLICIES.RAP_BRANCH
 AS (BRANCH_ID NUMBER) RETURNS BOOLEAN ->
-    IS_DATABASE_ROLE_IN_SESSION('RL_PII_GEO_FULL_AR')
+    IS_ROLE_IN_SESSION('FR_DATA_ENGINEER')
+    OR IS_DATABASE_ROLE_IN_SESSION('RL_PII_GEO_FULL_AR')
     OR NOT IS_ROLE_IN_SESSION('FR_BRANCH_MANAGER')
-    OR EXISTS (
-        SELECT 1 FROM GOVERNANCE.POLICIES.RLS_BRANCH_ACCESS m
+    OR BRANCH_ID IN (
+        SELECT m.ALLOWED_BRANCH_ID FROM GOVERNANCE.POLICIES.RLS_BRANCH_ACCESS m
         WHERE m.USER_NAME = CURRENT_USER()
-          AND m.ALLOWED_BRANCH_ID = BRANCH_ID
     );
 
 CREATE OR REPLACE ROW ACCESS POLICY GOVERNANCE.POLICIES.RAP_COUNTRY
 AS (COUNTRY_CODE VARCHAR) RETURNS BOOLEAN ->
-    IS_DATABASE_ROLE_IN_SESSION('RL_PII_GEO_FULL_AR')
+    IS_ROLE_IN_SESSION('FR_DATA_ENGINEER')
+    OR IS_DATABASE_ROLE_IN_SESSION('RL_PII_GEO_FULL_AR')
     OR NOT IS_ROLE_IN_SESSION('FR_COUNTRY_DIRECTOR')
-    OR EXISTS (
-        SELECT 1 FROM GOVERNANCE.POLICIES.RLS_COUNTRY_ACCESS m
+    OR COUNTRY_CODE IN (
+        SELECT m.ALLOWED_COUNTRY_CODE FROM GOVERNANCE.POLICIES.RLS_COUNTRY_ACCESS m
         WHERE m.USER_NAME = CURRENT_USER()
-          AND m.ALLOWED_COUNTRY_CODE = COUNTRY_CODE
     );
 
 -- Attach each policy to its tag. RESTRICTIVE is the default; it is written out for clarity.
@@ -381,6 +385,9 @@ ALTER SCHEMA PROD_ACME.SILVER SET TAG GOVERNANCE.TAGS.RLS_BRANCH_SCOPE = 'branch
 ALTER SCHEMA PROD_ACME.GOLD   SET TAG GOVERNANCE.TAGS.RLS_BRANCH_SCOPE = 'branch',
                                        GOVERNANCE.TAGS.RLS_COUNTRY_SCOPE = 'country';
 ```
+
+**Why the lookup is an uncorrelated `IN`.** A dynamic table that reads a protected table inlines the policy into its own query. The original correlated `EXISTS` made that query impossible to refresh incrementally, and from 2026-12-02 15:21 SILVER stopped refreshing (`Change tracking is not supported on queries with correlated subquery expressions`). Never write a policy lookup that mentions the policy column inside the subquery.
+
 
 **Why tag the schemas.** Tags set on a schema are inherited by tables and views created later, including dynamic tables recreated with `CREATE OR REPLACE`. This removes the timing problem of tagging tables before dbt runs. RAW and BRONZE are not tagged because only data engineering and risk roles can read them.
 
@@ -509,9 +516,108 @@ Every table can carry policies of different types at once, and query results ref
 
 ## 7. Semantic layer and AI
 
-- Semantic view `GOLD.SV_ACME_BANKING` over the GOLD facts, dimensions and marts. Metrics include total deposits, net interest margin, card spend, NPL ratio, sales pipeline value, campaign ROI and churn rate.
-- Cortex Search service `GOLD.CS_COMPLAINTS` over complaint descriptions and FAQ articles (`GOVERNANCE.SEED.FAQ`).
-- Cortex Agent `AGENT_ACME_BANKING` using the semantic view for structured questions and the search service for policy and complaint text. Verified queries are curated for the top 20 business questions.
+- 46 native semantic views in `PROD_ACME.GOLD` (`sql/07_semantic_views.sql`, executed 2026-12-04), named `SV_<AREA>_<TOPIC>`: five per area (REF, CUS, FIN, LND, CRD, SLS, MKT, RSK, SUP) plus `SV_EXEC_BANK_360`. 64 verified queries are embedded in them. Created by `FR_DATA_ENGINEER`; `RL_SC_GOLD_RW_AR` holds `CREATE SEMANTIC VIEW` and `RL_SC_GOLD_RO_AR` holds `SELECT` on future semantic views. Masking, row access, aggregation and join policies of the underlying GOLD tables apply to every query, so each role sees only what it is allowed to see.
+- Each view answers questions for one topic. Ask Cortex Analyst or the agent in natural language and the view supplies the metrics, dimensions and time comparisons:
+
+**Reference** (`REF_`)
+
+| Semantic view | Source | What you get |
+|---|---|---|
+| `SV_REF_PRODUCT_CATALOG` | DIM_PRODUCT | Take-up of each product: accounts, balances, loans, cards, contracts and average spread, by product family and category. |
+| `SV_REF_BRANCH_NETWORK` | DIM_BRANCH | Size and health of each branch: customers, deposits, loans, loan-to-deposit, churn, staff productivity and budgets, by city, country and region. |
+| `SV_REF_PRODUCT_ADOPTION_BY_GEO` | FCT_TRANSACTIONS + DIM_PRODUCT | Where and how each product is used: transaction count and volume per product family, country, region, channel and month. |
+| `SV_REF_FX_PRICING` | FCT_FX_CONVERSIONS | FX pricing: conversions, volume, applied spread and spread revenue by currency pair, channel, country and month, with MoM and YoY change. |
+| `SV_REF_ORG_STRUCTURE` | DIM_EMPLOYEE | Headcount by role, department, manager, tenure and branch, plus average tenure and team size. |
+
+**Customers** (`CUS_`)
+
+| Semantic view | Source | What you get |
+|---|---|---|
+| `SV_CUS_CUSTOMER_360` | DIM_CUSTOMER | Customer 360: customers, deposits, loans, products held, credit score, tenure and churn by segment, geography and branch, plus deposit concentration. |
+| `SV_CUS_CHURN` | FEAT_CUSTOMER_FEATURES | Who churned or is at risk, by 90-day behaviour, product depth, service friction and credit band. |
+| `SV_CUS_SEGMENTATION` | DIM_CUSTOMER | Customer value tiers and cross-sell penetration (loan, card, foreign currency) by income band, age band and geography. |
+| `SV_CUS_CONSENT_PRIVACY` | DIM_CUSTOMER | Consent coverage: customers with and without an active consent by segment, country and language. |
+| `SV_CUS_ACQUISITION` | DIM_CUSTOMER | New customers per month, quarter and year by segment, country and branch, with retention and cumulative growth. |
+
+**Finance** (`FIN_`)
+
+| Semantic view | Source | What you get |
+|---|---|---|
+| `SV_FIN_PL` | MART_FINANCE_PL | Monthly ledger credits, debits and net movement per country, branch and account, with MoM and YoY. Deposit-side accounts only, not a full income statement. |
+| `SV_FIN_BRANCH_BUDGET` | MART_BRANCH_PERFORMANCE | Branch results against budget: revenue, attainment bands, budgeted cost-to-income, deposits, loans and service indicators. |
+| `SV_FIN_DAILY_KPIS` | MART_DAILY_KPIS | Daily bank KPIs: flows, revenue mix, card spend, FX, loan receipts and late payments, with MoM and YoY. |
+| `SV_FIN_TRANSACTIONS` | FCT_TRANSACTIONS | Transaction inflows, outflows and channel mix by category, currency, product family, segment and geography. |
+| `SV_FIN_GL_DETAIL` | FCT_GL_ENTRIES | Controller view of the general ledger: entries by account, type, side, currency, month and branch, with a balance check and swing detection. |
+
+**Lending** (`LND_`)
+
+| Semantic view | Source | What you get |
+|---|---|---|
+| `SV_LND_PORTFOLIO` | DIM_CUSTOMER | Loan portfolio by segment, credit band and geography: borrowers, outstanding balance, non-performing exposure and loan-to-deposit. |
+| `SV_LND_REPAYMENT` | FCT_LOAN_PAYMENTS | Repayment behaviour: principal and interest paid, on-time and late payments, delinquency buckets and days late. |
+| `SV_LND_ASSET_QUALITY` | MART_RISK_COMPLIANCE | Asset quality by origination month, country and branch: originations, outstanding, NPL exposure and NPL ratio (vintage view). |
+| `SV_LND_PRODUCT_PROFITABILITY` | FCT_LOAN_PAYMENTS + DIM_PRODUCT | Loan product performance: interest and principal received, interest share, late rate and take-up by product, segment and geography. |
+| `SV_LND_CUSTOMER_EXPOSURE` | DIM_CUSTOMER + FEAT_CUSTOMER_FEATURES | Borrower exposure and collections priority: loans, non-performing loans, deposits and late-payment history per customer. |
+
+**Cards** (`CRD_`)
+
+| Semantic view | Source | What you get |
+|---|---|---|
+| `SV_CRD_SPEND` | FCT_CARD_TRANSACTIONS | Card spend by card type, network, merchant category, status, country and month, with approval rate and ticket size. |
+| `SV_CRD_DISPUTES` | FCT_CARD_TRANSACTIONS | Card disputes: dispute rate, disputed value, reasons, outcomes and resolution time. |
+| `SV_CRD_MERCHANT` | FCT_CARD_TRANSACTIONS | Merchant and category analysis: spend, tickets, customers, share of spend and dispute rate. |
+| `SV_CRD_PORTFOLIO` | DIM_CUSTOMER + FEAT_CUSTOMER_FEATURES | Card penetration, cards per holder and 90-day card activity by segment, credit band and geography. |
+| `SV_CRD_COUNTRY_TRENDS` | MART_DAILY_KPIS | Card trends by country and month: spend, transactions, disputes, ticket size and share of total, with MoM and YoY. |
+
+**Sales** (`SLS_`)
+
+| Semantic view | Source | What you get |
+|---|---|---|
+| `SV_SLS_PIPELINE` | MART_SALES_PIPELINE | Pipeline, weighted pipeline, wins, losses, win rate and deal size by close month, product family, lead source and geography. |
+| `SV_SLS_REP_PERFORMANCE` | DIM_EMPLOYEE | Sales rep results against target: won amount, attainment bands, win rate and open pipeline by employee, manager and branch. |
+| `SV_SLS_LEAD_FUNNEL` | FCT_OPPORTUNITIES | Lead-to-win funnel: opportunities by stage, wins, losses, conversion and sales cycle by lead source, product and month. |
+| `SV_SLS_PRODUCT_WINS` | FCT_OPPORTUNITIES | Won business by product: signed amount, contracts, average deal and share by family, product, month and geography. |
+| `SV_SLS_BRANCH_SALES` | FCT_OPPORTUNITIES + DIM_BRANCH | Branch sales comparison: pipeline, wins and win rate next to branch size, staff and customers. |
+
+**Marketing** (`MKT_`)
+
+| Semantic view | Source | What you get |
+|---|---|---|
+| `SV_MKT_CAMPAIGN_ROI` | MART_MARKETING_ROI | Campaign funnel and ROI: impressions, clicks, conversions, revenue, CTR and conversion rate. Budget and ROI are only correct grouped by campaign_id. |
+| `SV_MKT_FUNNEL` | FCT_CAMPAIGN_EVENTS | Event-level marketing funnel by campaign, channel, segment, country and month, including reach. |
+| `SV_MKT_CHANNEL_MIX` | FCT_CAMPAIGN_EVENTS | Channel mix and efficiency: share of conversions and revenue by channel, with revenue per conversion by region and month. |
+| `SV_MKT_LEAD_ATTRIBUTION` | FCT_OPPORTUNITIES | Campaign-to-sales attribution: opportunities, wins and signed amount by campaign id, lead source and product family. |
+| `SV_MKT_SEGMENT_RESPONSE` | FCT_CAMPAIGN_EVENTS + DIM_CUSTOMER | Who responds to campaigns: clicks, conversions and revenue by segment, credit band and age band, without exposing customer ids. |
+
+**Risk and compliance** (`RSK_`)
+
+| Semantic view | Source | What you get |
+|---|---|---|
+| `SV_RSK_AML_ALERTS` | FCT_AML_ALERTS | AML alerts by rule, status, score band, channel and geography: volumes, open alerts, SAR filings, false positives and triggering value. |
+| `SV_RSK_COMPLIANCE_MART` | MART_RISK_COMPLIANCE | Monthly compliance position per country and branch: AML alerts, SARs, complaints, escalations and KYC reviews and failures, with MoM and YoY. |
+| `SV_RSK_CREDIT_RISK` | FEAT_CUSTOMER_FEATURES | Credit risk by band, segment and geography: default rate, exposure of defaulted customers, payment lateness and credit score. |
+| `SV_RSK_HIGH_RISK_CUSTOMERS` | FCT_AML_ALERTS + DIM_CUSTOMER | Customers behind AML alerts: alert counts, SARs and triggering value next to the customer profile. Names need unmasked PII access. |
+| `SV_RSK_ALERT_OPERATIONS` | FCT_AML_ALERTS | AML alert operations: backlog ageing, oldest open alerts, intake by month and SAR conversion by rule and branch. |
+
+**Customer support** (`SUP_`)
+
+| Semantic view | Source | What you get |
+|---|---|---|
+| `SV_SUP_TICKETS` | FCT_SUPPORT_TICKETS | Support tickets by channel, priority, subject, segment and geography: volumes, open tickets, handling time and customers served. |
+| `SV_SUP_SLA` | FCT_SUPPORT_TICKETS | SLA performance: met rate, breaches and handling time by priority, channel, branch, country and month. |
+| `SV_SUP_BACKLOG` | FCT_SUPPORT_TICKETS | Open support backlog and its age by priority, channel and branch. |
+| `SV_SUP_CUSTOMER_EXPERIENCE` | FEAT_CUSTOMER_FEATURES | Is poor service linked to churn? Churn rate by number of tickets, SLA breaches and complaints per customer. |
+| `SV_SUP_CHANNEL_EFFICIENCY` | FCT_SUPPORT_TICKETS | Support channel efficiency: ticket share, handling time and SLA rate by channel, region and month. |
+
+**Executive**
+
+| Semantic view | Source | What you get |
+|---|---|---|
+| `SV_EXEC_BANK_360` | MART_DAILY_KPIS + MART_BRANCH_PERFORMANCE + MART_RISK_COMPLIANCE | Executive view of the bank: revenue, flows, balances, budget attainment, churn, NPL ratio and compliance by month, country, region and branch. |
+
+- Known caveats: `MART_MARKETING_ROI` repeats the campaign budget on every country and branch row, so budget and ROI are correct only when grouped by `campaign_id`; GOLD holds no actual OPEX, so cost-to-income uses `OPEX_BUDGET_USD`; ageing metrics (`SV_RSK_ALERT_OPERATIONS`, `SV_SUP_BACKLOG`) are measured to the current date when queried.
+- Planned, not built yet: Cortex Search service `GOLD.CS_COMPLAINTS` over complaint descriptions and FAQ articles (`GOVERNANCE.SEED.FAQ`).
+- Planned, not built yet: Cortex Agent `AGENT_ACME_BANKING` using the semantic view for structured questions and the search service for policy and complaint text. Verified queries are curated for the top 20 business questions.
 
 ## 8. Consumers
 
@@ -519,7 +625,7 @@ Every table can carry policies of different types at once, and query results ref
 |---|---|---|---|
 | Executive, finance, sales, marketing, risk dashboards | AI/BI dashboards | GOLD | Role-based |
 | Quarterly board report | Self-contained HTML (html-authoring rules) | GOLD exported to JSON at build time | Shared as file; no runtime network calls |
-| Branch manager app | Streamlit in Snowflake, container runtime | GOLD, RLS | `FR_BRANCH_MANAGER` |
+| Branch manager executive view | Streamlit in Snowflake, container runtime | GOLD semantic views and tables, RLS | `FR_BRANCH_MANAGER` |
 | Partner and internal API | SAR app (FastAPI) with `APPLICATION SERVICE` | GOLD | `FR_APP_CONSUMER` |
 | Business Q&A | Cortex Agent | Semantic view and Cortex Search | `FR_APP_CONSUMER` |
 | Churn and default scores | Snowpark ML model and scoring procedure | FEAT tables | `FR_DATA_SCIENTIST` |
@@ -566,12 +672,34 @@ outstanding balance rather than averaging a ratio.
 ### 8.2 Branch manager app (`streamlit/branch_manager/`)
 
 `PROD_ACME.GOLD.ACME_BRANCH_MANAGER`, deployed with `snow streamlit deploy`
-from `snowflake.yml`. Files: `streamlit_app.py`, `snowflake.yml`, `setup.sql`.
+from `snowflake.yml`. Files: `streamlit_app.py`, `snowflake.yml`, `setup.sql`,
+`.streamlit/config.toml`.
 
-The app contains no access-control logic. Its queries read `GOLD` with no
-predicate restricting which branches the viewer may see; `RAP_BRANCH` and
+The app contains no access-control logic. Its queries read `GOLD` (tables and
+semantic views) with no predicate restricting which branches the viewer may see; `RAP_BRANCH` and
 `RAP_COUNTRY` do the filtering. The branch selector is populated from
 `DIM_BRANCH`, so a manager mapped to two branches sees two options.
+
+**Sections.** The app is an executive view with a scope selector (all visible
+branches, or one) and a months-shown slider in the sidebar. A segmented control
+picks one section, and only that section's queries run.
+
+| Section | What it shows | Source |
+|---|---|---|
+| Executive summary | Revenue, revenue vs prior year, net flow and volume with MoM/YoY deltas and sparklines; customers, deposits, loans, loan to deposit; SLA, NPL ratio, churn, open AML alerts; auto-written highlights; revenue vs prior year, revenue mix, money in and out | `SV_FIN_DAILY_KPIS`, `SV_FIN_BRANCH_BUDGET`, `SV_LND_ASSET_QUALITY`, `SV_RSK_AML_ALERTS`, `SV_SUP_SLA` |
+| Growth and revenue | Channel mix, volume by product family, sales pipeline (open, weighted, won), card spend and approval rate, top merchant categories | `SV_FIN_TRANSACTIONS`, `SV_SLS_PIPELINE`, `SV_CRD_SPEND` |
+| Risk and compliance | NPL ratio, late payment rate, KYC failure and escalation rates, NPL by origination year, default rate by credit band, delinquency buckets, AML alerts by rule | `SV_LND_ASSET_QUALITY`, `SV_LND_REPAYMENT`, `SV_RSK_CREDIT_RISK`, `SV_RSK_AML_ALERTS`, `SV_RSK_COMPLIANCE_MART` |
+| Service and churn | SLA met, handling time, open and aged tickets, churn by a chosen driver, customers and deposits at risk by segment | `SV_SUP_SLA`, `SV_SUP_BACKLOG`, `SV_CUS_CHURN` |
+| Customer detail | Top customers, per-customer transaction drill-down, latest tickets (row level, PII masked by policy) | `DIM_CUSTOMER`, `FCT_TRANSACTIONS`, `FCT_SUPPORT_TICKETS` |
+| Data protection | A sample of customers as this role reads them (masked), one fictional customer through the full, partial and no-access roles, the live list of policies on `DIM_CUSTOMER`, and a button that tries to read national IDs and is stopped by the projection policy | `DIM_CUSTOMER`, `INT_CUSTOMERS`, `INFORMATION_SCHEMA.POLICY_REFERENCES` |
+| Access evidence | Owner's vs caller's rights, for a table and for a semantic view | `DIM_BRANCH`, `SV_FIN_BRANCH_BUDGET` |
+
+Semantic views are aggregate-only, so the row-level lists stay on GOLD tables.
+A semantic view reads the same policy-protected tables, so `RAP_BRANCH` scopes
+every KPI to the viewer with no predicate in the app. A policy can still block a
+panel (for example an aggregation policy on a very small group); the app shows
+that as a warning instead of failing the page. The theme is set in
+`.streamlit/config.toml` (included in `artifacts`).
 
 This requires **restricted caller's rights**, which carry three hard
 constraints:
@@ -583,8 +711,8 @@ constraints:
   this app cannot demonstrate RLS.
 - **Caller grants.** The app cannot use a viewer privilege unless an
   administrator allows it: `GRANT CALLER USAGE` on the database, schema and
-  warehouse, and `GRANT INHERITED CALLER SELECT ON ALL DYNAMIC TABLES IN SCHEMA
-  PROD_ACME.GOLD`, all to the app owner role. Granting these needs
+  warehouse, `GRANT INHERITED CALLER SELECT ON ALL DYNAMIC TABLES IN SCHEMA PROD_ACME.GOLD`
+  and the same on `ALL SEMANTIC VIEWS`, plus `CALLER USAGE` on the SILVER schema and `INHERITED CALLER SELECT` on its dynamic tables for the projection demo, all to the app owner role. Granting these needs
   `MANAGE CALLER GRANTS ON ACCOUNT`.
 - **The viewer's default role.** A caller's rights session uses the viewer's
   `DEFAULT_ROLE`, not the role selected in Snowsight, and secondary roles stay
@@ -599,9 +727,10 @@ valid for two minutes. Viewer query results are **not** cached (`ttl=0`) —
 `conn.query` caches across sessions by default, which would serve one manager's
 rows to another.
 
-The "Access evidence" tab runs the same `COUNT(*)` over both connections side by
-side: owner's rights returns 150 branches, caller's rights returns the viewer's
-mapped branches.
+The "Access evidence" section runs the same count over both connections side by
+side, once on `DIM_BRANCH` and once through `SV_FIN_BRANCH_BUDGET`: owner's
+rights returns 150 branches, caller's rights returns the viewer's mapped
+branches, and the semantic view agrees with the table.
 
 **Cold start.** The app runs as an SPCS service on a compute pool with
 `AUTO_SUSPEND_SECS = 600`. If the pool has gone idle, the first open has to
@@ -619,11 +748,91 @@ Verified working on 2026-12-02: query history shows the app's queries executing
 as `ANA_BOGOTA` with `FR_BRANCH_MANAGER` (caller's rights) alongside the
 platform service user with `SYSADMIN` (owner's rights) for the evidence tab.
 
+### 8.3 Executive Ledger with Ask Cortex Analyst (`executive_analyst/`)
+
+A Next.js and React app with the same seven sections as 8.2 and an **Ask Cortex
+Analyst** panel on every page. It runs as a Snowpark Container Services service
+(`PROD_ACME.GOLD.ACME_EXECUTIVE_ANALYST`) in the same compute pool as 8.2,
+`SYSTEM_COMPUTE_POOL_CPU`.
+
+**Why a container service and not Snowflake App Runtime.** App Runtime lets the
+platform choose the compute: the `snowflake-app` manifest in Snowflake CLI 3.33
+has no compute pool field, so the pool cannot be pinned to the shared one. App
+Runtime Python and Streamlit apps run only on serverless compute. The code uses
+`@snowflake/sar-sdk`, which supports SPCS, so moving it to App Runtime later
+means dropping the Dockerfile and deploying with `snow app deploy`.
+
+**Identity.** The service spec sets `capabilities.securityContext.executeAsCaller`.
+Snowflake adds the signed-in user's token to each request, and the app runs every
+query and every Cortex Analyst call with it. The row access policy, masking and
+projection policies therefore apply to the page and to the Analyst answers.
+
+**How the panel answers.** The browser sends the page slug and the conversation to
+`/api/analyst`. The server maps the slug to that page's semantic views, calls
+`POST /api/v2/cortex/analyst/message` with the viewer's token, and runs each
+returned SQL block on the same caller connection if it is a single `SELECT` or
+`WITH`. The reply carries the text, suggestions, the result rows (capped at 500)
+and the SQL.
+
+| Page | Cortex Analyst reads |
+| --- | --- |
+| Branch network (landing page, map) | `SV_FIN_BRANCH_BUDGET`, `SV_EXEC_BANK_360`, `SV_CUS_CHURN` |
+| Executive summary | `SV_EXEC_BANK_360`, `SV_FIN_BRANCH_BUDGET`, `SV_FIN_DAILY_KPIS` |
+| Growth and revenue | `SV_FIN_TRANSACTIONS`, `SV_SLS_PIPELINE`, `SV_SLS_LEAD_FUNNEL`, `SV_CRD_SPEND` |
+| Risk and compliance | `SV_LND_ASSET_QUALITY`, `SV_LND_REPAYMENT`, `SV_RSK_CREDIT_RISK`, `SV_RSK_AML_ALERTS`, `SV_RSK_COMPLIANCE_MART` |
+| Service and churn | `SV_SUP_SLA`, `SV_SUP_BACKLOG`, `SV_CUS_CHURN`, `SV_SUP_CUSTOMER_EXPERIENCE` |
+| Customer detail | `SV_CUS_CUSTOMER_360`, `SV_LND_CUSTOMER_EXPOSURE` |
+| Data protection | `SV_CUS_CUSTOMER_360`, `SV_RSK_HIGH_RISK_CUSTOMERS` |
+| Access evidence | `SV_FIN_BRANCH_BUDGET` |
+
+**Deploy.** `executive_analyst/setup.sql` has the order: owner grants (caller
+grants on GOLD, SILVER, the warehouse and the semantic views, `BIND SERVICE
+ENDPOINT`), image repository `PROD_ACME.GOLD.ACME_IMAGES`, `docker build` and
+`push`, `CREATE SERVICE`, service role grants, verification.
+
+**Grants Cortex Analyst needs (confirmed 2026-12-07).** Besides the caller grants on tables,
+semantic views and the warehouse, the app owner needs
+`GRANT CALLER DATABASE ROLE SNOWFLAKE.CORTEX_USER TO ROLE SYSADMIN` (run as `ACCOUNTADMIN`,
+which holds `MANAGE CALLER GRANTS`). Without it Analyst answers HTTP 403 even though
+`PUBLIC` holds `CORTEX_USER`, because a restricted caller session can only use database
+roles the owner is allowed to run with. The viewer's default role must also be able to
+`SELECT` the semantic views (`RL_SC_GOLD_RO_AR`): the app ignores secondary roles, so a user
+whose default role is `ACCOUNTADMIN` gets a 403 too. `GRANT CALLER USE AI FUNCTIONS ON
+ACCOUNT` was not needed.
+
+**Connectivity check.** Confirmed on 2026-12-07 for the App Runtime app: Cortex Analyst answers
+with the viewer's token once the grants above are in place. After deploying either variant, open
+`/api/analyst/check` as `ANA_BOGOTA`: it must return `"ok": true`. If it reports a
+network error the service needs an external access integration; a 401 or 403
+points to `SNOWFLAKE.CORTEX_USER`, the semantic view `SELECT` or the caller grants.
+
+**Map (landing page).** The app opens on a map of the branches the viewer may see (`DIM_BRANCH`,
+row access policy applied), drawn without tiles or outside calls: country outlines from the
+`world-atlas` package projected on the server with `d3-geo`, and branch positions from a lookup of
+the 98 cities in `lib/geo.ts` (not from the data). Measures: deposits, customers, loans, revenue
+budget, churn. Clicking a branch sets `?branch=` and scopes every page. A sample-data preview
+(`PREVIEW_FIXTURES=1`) lets the design be reviewed without an account and is refused on Snowflake.
+
+**Performance.** The page frame (sidebar, header, Ask button) is sent before any query
+runs and each section streams in behind a skeleton; every block of a page shares one
+caller session; results are cached in memory per viewer (key `user | role | page |
+scope`) for five minutes, with a Refresh button, and the Access evidence page is never
+cached. See `executive_analyst/README.md`, Performance.
+
+**Second deployment, for comparison.** The same code also deploys as a Snowflake
+App Runtime application service, `PROD_ACME.GOLD.ACME_EXECUTIVE_ANALYST_SAR`
+(`executive_analyst/app.yml` and `setup_sar.sql`, deployed with `snow app deploy`).
+The platform chooses its compute, builds it from `app.yml` without an image, and
+injects the caller token with no spec. `executive_analyst/README.md` has the
+side-by-side table (compute, build, deploy, caller's rights, access grant, idle
+behaviour, logs). Both expose `/api/analyst/check`.
+
 ## 9. Orchestration
 
 | Job | Mechanism | Schedule |
 |---|---|---|
 | Synthetic generation | `CALL GOVERNANCE.UTILS.GEN_ACME_DATA(...)` | Manual, once |
+| Data corrections | `sql/07b_data_fixes.sql` | Manual, once, after GOLD exists |
 | RAW to BRONZE | Task graph with streams | Every 30 minutes (demo) |
 | SILVER dynamic tables | `TARGET_LAG = DOWNSTREAM`, driven by GOLD | On demand |
 | GOLD dynamic tables | `TARGET_LAG = '1 hour'` | Continuous |
@@ -640,7 +849,8 @@ platform service user with `SYSADMIN` (owner's rights) for the evidence tab.
 5. `04_silver_dynamic_tables.sql` - SILVER dynamic tables (`DOWNSTREAM`).
 6. `05_gold_dynamic_tables.sql` - GOLD dimensions, facts, marts and the feature table (`1 hour`).
 7. `06_rls_and_policies.sql` - RLS tags, mapping tables, row access policies, the aggregation and join tag bindings, and `VALIDATE_ACME_GOVERNANCE()`.
-8. `07_semantic_view_and_agent.sql` - semantic view, Cortex Search service and agent.
+8. `07_semantic_views.sql` - the 46 semantic views (executed). The Cortex Search service and the agent are a later script.
+8b. `07b_data_fixes.sql` - section 0 unfreezes SILVER (row access policy bodies, resume), then budgets reset to the branch run rate, AML alerts and tickets worked down, the 365-day churn window (statements of `05`, `06` section 7 and `07` to re-run), and Sales Officers spread over every branch. Run it as `FR_DATA_ENGINEER` with the schema set (`USE SCHEMA PROD_ACME.SILVER` or `GOLD`): the statements in `04` and `05` carry no schema.
 9. `08_ml_churn.ipynb` - training and scoring.
 10. Consumers: `dashboards/`, `html_report/`, `streamlit/`, `sar/`. For the
     branch manager app, run `streamlit/branch_manager/setup.sql` sections 1-4,
@@ -648,6 +858,10 @@ platform service user with `SYSADMIN` (owner's rights) for the evidence tab.
     5-6.
 
 ## 11. Open items
+
+- Data fixes found on 2026-12-04, applied by `07b_data_fixes.sql` (source scripts already carry them): budgets were 12 months long and 5 to 30 times a branch's revenue, so attainment read 0.5 to 29 percent; AML alerts and tickets from 2021 were still open (oldest open ticket 862 days); churn was 55 percent because customers transact about ten times in six years and the window was 90 days (now 365 days, about 22 percent); and age, tenure and churn were measured from `CURRENT_DATE()`, so they drifted as the demo aged (now the last transaction day).
+- Sales officers existed in only 50 of 150 branches (a modulo artifact of the employee generator); `07b_data_fixes.sql` section 4 spreads them over the branches of their own country.
+- Known and left as is: fee revenue is about 0.3 percent of revenue, so loan interest dominates the revenue mix; revenue roughly doubles year on year because the portfolio ramps up over the data set.
 
 - SILVER and GOLD use dynamic tables rather than dbt (decided 2026-11-30): fewer moving parts, no deploy step, and automatic incremental maintenance of the million-row facts. A dbt version of the same layers would be a separate demo.
 - Dimensions are type-1 until the generator produces changes to the source rows; SCD2 would need a custom-incrementalization dynamic table.

@@ -204,11 +204,112 @@ Card PAN, national IDs and passport numbers are additionally protected by a tag-
 |---|---|---|---|
 | AI/BI dashboards | Executives, finance, sales, marketing, risk | GOLD | Five dashboards: Executive KPIs, Finance and P&L, Sales pipeline, Marketing ROI, Risk and compliance |
 | HTML report | Board, quarterly | GOLD (pre-rendered) | Self-contained file with embedded data and charts |
-| Streamlit in Snowflake app | Branch managers | GOLD, RLS applied | Branch selector, customer list, account and transaction drill-down. Runs with restricted caller's rights on a container runtime, so the row access policy filters by the viewer rather than by the app owner |
+| Streamlit in Snowflake app | Branch managers and executives | GOLD semantic views and tables, RLS applied | Executive view with seven sections: executive summary (revenue vs prior year, balances, risk and service KPIs, highlights), growth and revenue, risk and compliance, service and churn, customer detail, data protection (masked customer data, the policies behind it, a blocked read), access evidence. Scope selector for all visible branches or one. Runs with restricted caller's rights on a container runtime, so the row access policy filters by the viewer rather than by the app owner |
+| Next.js app on Snowpark Container Services (`executive_analyst/`) | Branch managers and executives | Same semantic views and tables, RLS applied | The same seven sections with an Ask Cortex Analyst panel on every page: plain-language questions answered from that page's semantic views, with the SQL shown. Runs in the same compute pool as the Streamlit app, with the viewer's rights on every query and every Analyst call, so row filters and masking apply to the answers |
 | SAR app (Snowflake App Runtime) | Internal developers, partners | GOLD via REST API | API for loan eligibility simulation and product recommendations |
 | Cortex Agent | Business users | Semantic view over GOLD, Cortex Search on FAQs and complaints | Natural-language Q&A with verified queries |
 | ML model (Snowpark ML) | Data science, marketing | Feature table | Churn score and loan default score, registered in the model registry |
 | Scoring UDF and procedure | Operational systems | Model and feature table | Batch scoring of active customers |
+
+### 6.1 Semantic views
+
+46 semantic views on GOLD let business users ask questions in natural language (Cortex Analyst, Cortex Agent). What each one gives:
+
+**Reference** (`REF_`)
+
+| Semantic view | What you get |
+|---|---|
+| `SV_REF_PRODUCT_CATALOG` | Take-up of each product: accounts, balances, loans, cards, contracts and average spread, by product family and category. |
+| `SV_REF_BRANCH_NETWORK` | Size and health of each branch: customers, deposits, loans, loan-to-deposit, churn, staff productivity and budgets, by city, country and region. |
+| `SV_REF_PRODUCT_ADOPTION_BY_GEO` | Where and how each product is used: transaction count and volume per product family, country, region, channel and month. |
+| `SV_REF_FX_PRICING` | FX pricing: conversions, volume, applied spread and spread revenue by currency pair, channel, country and month, with MoM and YoY change. |
+| `SV_REF_ORG_STRUCTURE` | Headcount by role, department, manager, tenure and branch, plus average tenure and team size. |
+
+**Customers** (`CUS_`)
+
+| Semantic view | What you get |
+|---|---|
+| `SV_CUS_CUSTOMER_360` | Customer 360: customers, deposits, loans, products held, credit score, tenure and churn by segment, geography and branch, plus deposit concentration. |
+| `SV_CUS_CHURN` | Who churned or is at risk, by 90-day behaviour, product depth, service friction and credit band. |
+| `SV_CUS_SEGMENTATION` | Customer value tiers and cross-sell penetration (loan, card, foreign currency) by income band, age band and geography. |
+| `SV_CUS_CONSENT_PRIVACY` | Consent coverage: customers with and without an active consent by segment, country and language. |
+| `SV_CUS_ACQUISITION` | New customers per month, quarter and year by segment, country and branch, with retention and cumulative growth. |
+
+**Finance** (`FIN_`)
+
+| Semantic view | What you get |
+|---|---|
+| `SV_FIN_PL` | Monthly ledger credits, debits and net movement per country, branch and account, with MoM and YoY. Deposit-side accounts only, not a full income statement. |
+| `SV_FIN_BRANCH_BUDGET` | Branch results against budget: revenue, attainment bands, budgeted cost-to-income, deposits, loans and service indicators. |
+| `SV_FIN_DAILY_KPIS` | Daily bank KPIs: flows, revenue mix, card spend, FX, loan receipts and late payments, with MoM and YoY. |
+| `SV_FIN_TRANSACTIONS` | Transaction inflows, outflows and channel mix by category, currency, product family, segment and geography. |
+| `SV_FIN_GL_DETAIL` | Controller view of the general ledger: entries by account, type, side, currency, month and branch, with a balance check and swing detection. |
+
+**Lending** (`LND_`)
+
+| Semantic view | What you get |
+|---|---|
+| `SV_LND_PORTFOLIO` | Loan portfolio by segment, credit band and geography: borrowers, outstanding balance, non-performing exposure and loan-to-deposit. |
+| `SV_LND_REPAYMENT` | Repayment behaviour: principal and interest paid, on-time and late payments, delinquency buckets and days late. |
+| `SV_LND_ASSET_QUALITY` | Asset quality by origination month, country and branch: originations, outstanding, NPL exposure and NPL ratio (vintage view). |
+| `SV_LND_PRODUCT_PROFITABILITY` | Loan product performance: interest and principal received, interest share, late rate and take-up by product, segment and geography. |
+| `SV_LND_CUSTOMER_EXPOSURE` | Borrower exposure and collections priority: loans, non-performing loans, deposits and late-payment history per customer. |
+
+**Cards** (`CRD_`)
+
+| Semantic view | What you get |
+|---|---|
+| `SV_CRD_SPEND` | Card spend by card type, network, merchant category, status, country and month, with approval rate and ticket size. |
+| `SV_CRD_DISPUTES` | Card disputes: dispute rate, disputed value, reasons, outcomes and resolution time. |
+| `SV_CRD_MERCHANT` | Merchant and category analysis: spend, tickets, customers, share of spend and dispute rate. |
+| `SV_CRD_PORTFOLIO` | Card penetration, cards per holder and 90-day card activity by segment, credit band and geography. |
+| `SV_CRD_COUNTRY_TRENDS` | Card trends by country and month: spend, transactions, disputes, ticket size and share of total, with MoM and YoY. |
+
+**Sales** (`SLS_`)
+
+| Semantic view | What you get |
+|---|---|
+| `SV_SLS_PIPELINE` | Pipeline, weighted pipeline, wins, losses, win rate and deal size by close month, product family, lead source and geography. |
+| `SV_SLS_REP_PERFORMANCE` | Sales rep results against target: won amount, attainment bands, win rate and open pipeline by employee, manager and branch. |
+| `SV_SLS_LEAD_FUNNEL` | Lead-to-win funnel: opportunities by stage, wins, losses, conversion and sales cycle by lead source, product and month. |
+| `SV_SLS_PRODUCT_WINS` | Won business by product: signed amount, contracts, average deal and share by family, product, month and geography. |
+| `SV_SLS_BRANCH_SALES` | Branch sales comparison: pipeline, wins and win rate next to branch size, staff and customers. |
+
+**Marketing** (`MKT_`)
+
+| Semantic view | What you get |
+|---|---|
+| `SV_MKT_CAMPAIGN_ROI` | Campaign funnel and ROI: impressions, clicks, conversions, revenue, CTR and conversion rate. Budget and ROI are only correct grouped by campaign_id. |
+| `SV_MKT_FUNNEL` | Event-level marketing funnel by campaign, channel, segment, country and month, including reach. |
+| `SV_MKT_CHANNEL_MIX` | Channel mix and efficiency: share of conversions and revenue by channel, with revenue per conversion by region and month. |
+| `SV_MKT_LEAD_ATTRIBUTION` | Campaign-to-sales attribution: opportunities, wins and signed amount by campaign id, lead source and product family. |
+| `SV_MKT_SEGMENT_RESPONSE` | Who responds to campaigns: clicks, conversions and revenue by segment, credit band and age band, without exposing customer ids. |
+
+**Risk and compliance** (`RSK_`)
+
+| Semantic view | What you get |
+|---|---|
+| `SV_RSK_AML_ALERTS` | AML alerts by rule, status, score band, channel and geography: volumes, open alerts, SAR filings, false positives and triggering value. |
+| `SV_RSK_COMPLIANCE_MART` | Monthly compliance position per country and branch: AML alerts, SARs, complaints, escalations and KYC reviews and failures, with MoM and YoY. |
+| `SV_RSK_CREDIT_RISK` | Credit risk by band, segment and geography: default rate, exposure of defaulted customers, payment lateness and credit score. |
+| `SV_RSK_HIGH_RISK_CUSTOMERS` | Customers behind AML alerts: alert counts, SARs and triggering value next to the customer profile. Names need unmasked PII access. |
+| `SV_RSK_ALERT_OPERATIONS` | AML alert operations: backlog ageing, oldest open alerts, intake by month and SAR conversion by rule and branch. |
+
+**Customer support** (`SUP_`)
+
+| Semantic view | What you get |
+|---|---|
+| `SV_SUP_TICKETS` | Support tickets by channel, priority, subject, segment and geography: volumes, open tickets, handling time and customers served. |
+| `SV_SUP_SLA` | SLA performance: met rate, breaches and handling time by priority, channel, branch, country and month. |
+| `SV_SUP_BACKLOG` | Open support backlog and its age by priority, channel and branch. |
+| `SV_SUP_CUSTOMER_EXPERIENCE` | Is poor service linked to churn? Churn rate by number of tickets, SLA breaches and complaints per customer. |
+| `SV_SUP_CHANNEL_EFFICIENCY` | Support channel efficiency: ticket share, handling time and SLA rate by channel, region and month. |
+
+**Executive**
+
+| Semantic view | What you get |
+|---|---|
+| `SV_EXEC_BANK_360` | Executive view of the bank: revenue, flows, balances, budget attainment, churn, NPL ratio and compliance by month, country, region and branch. |
 
 ## 7. Glossary
 
