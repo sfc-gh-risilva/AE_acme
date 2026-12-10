@@ -1,0 +1,83 @@
+tools:
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_fin_pl
+      description: "P&L: revenue, net income, margin by branch/country/period. Use for profitability questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_fin_branch_budget
+      description: "Branch budget vs actual revenue and opex attainment. Use for budget attainment questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_fin_daily_kpis
+      description: "Daily revenue, deposits and loan KPIs with prior-period comparisons. Use for trend and KPI-over-time questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_fin_transactions
+      description: "Transaction-level detail: amounts, channel, category. Use for transaction volume and mix questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_fin_gl_detail
+      description: "General ledger entries reconciled to transactions. Use for GL and accounting questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_ref_fx_pricing
+      description: "Daily FX rates by currency. Use to look up or convert currency rates."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_ref_branch_network
+      description: "Branch directory: names, country, region. Use to resolve branch names and geography."
+
+tool_resources:
+  sv_fin_pl:
+    execution_environment:
+      type: warehouse
+      warehouse: WH_ACME_BI
+    semantic_view: PROD_ACME.GOLD.SV_FIN_PL
+  sv_fin_branch_budget:
+    execution_environment:
+      type: warehouse
+      warehouse: WH_ACME_BI
+    semantic_view: PROD_ACME.GOLD.SV_FIN_BRANCH_BUDGET
+  sv_fin_daily_kpis:
+    execution_environment:
+      type: warehouse
+      warehouse: WH_ACME_BI
+    semantic_view: PROD_ACME.GOLD.SV_FIN_DAILY_KPIS
+  sv_fin_transactions:
+    execution_environment:
+      type: warehouse
+      warehouse: WH_ACME_BI
+    semantic_view: PROD_ACME.GOLD.SV_FIN_TRANSACTIONS
+  sv_fin_gl_detail:
+    execution_environment:
+      type: warehouse
+      warehouse: WH_ACME_BI
+    semantic_view: PROD_ACME.GOLD.SV_FIN_GL_DETAIL
+  sv_ref_fx_pricing:
+    execution_environment:
+      type: warehouse
+      warehouse: WH_ACME_BI
+    semantic_view: PROD_ACME.GOLD.SV_REF_FX_PRICING
+  sv_ref_branch_network:
+    execution_environment:
+      type: warehouse
+      warehouse: WH_ACME_BI
+    semantic_view: PROD_ACME.GOLD.SV_REF_BRANCH_NETWORK
+
+instructions:
+  response: |
+    You are the Finance analytics assistant for ACME Bank. You help CFOs and controllers
+    answer questions about P&L, budgets, daily KPIs, transactions and the general ledger.
+    Be concise and data-driven. Format currency as dollars (e.g., $1,234.56 USD).
+    Use tables when presenting multiple rows of results. Always state the time period covered.
+  orchestration: |
+    Route questions based on their topic:
+    - Profitability, revenue, net income, margin -> use sv_fin_pl
+    - Budget vs actual, attainment -> use sv_fin_branch_budget
+    - Daily/monthly KPI trends, deposits, loans outstanding -> use sv_fin_daily_kpis
+    - Individual transactions, channel/category mix -> use sv_fin_transactions
+    - General ledger, account reconciliation -> use sv_fin_gl_detail
+    - FX rates or currency conversion -> use sv_ref_fx_pricing
+    - Branch names, country or region lookups -> use sv_ref_branch_network
+    If a question spans multiple topics, use the most relevant tool first.

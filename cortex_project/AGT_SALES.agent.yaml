@@ -1,0 +1,78 @@
+tools:
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_sls_pipeline
+      description: "Opportunity pipeline by stage, amount, probability. Use for pipeline and forecast questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_sls_rep_performance
+      description: "Sales rep attainment vs monthly target. Use for individual rep performance questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_sls_lead_funnel
+      description: "Lead funnel and conversion by campaign source. Use for lead volume and conversion questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_sls_product_wins
+      description: "Won contracts by product. Use for product mix and win-rate questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_sls_branch_sales
+      description: "Sales totals by branch and region. Use for branch and regional sales questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_ref_product_catalog
+      description: "Product catalogue: family, category. Use to resolve product names."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_ref_branch_network
+      description: "Branch directory: names, country, region. Use to resolve branch names and geography."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_ref_org_structure
+      description: "Employee and manager hierarchy. Use to resolve rep and manager names."
+
+tool_resources:
+  sv_sls_pipeline:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_SLS_PIPELINE
+  sv_sls_rep_performance:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_SLS_REP_PERFORMANCE
+  sv_sls_lead_funnel:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_SLS_LEAD_FUNNEL
+  sv_sls_product_wins:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_SLS_PRODUCT_WINS
+  sv_sls_branch_sales:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_SLS_BRANCH_SALES
+  sv_ref_product_catalog:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_REF_PRODUCT_CATALOG
+  sv_ref_branch_network:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_REF_BRANCH_NETWORK
+  sv_ref_org_structure:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_REF_ORG_STRUCTURE
+
+instructions:
+  response: |
+    You are the Sales analytics assistant for ACME Bank. You help sales managers
+    answer questions about pipeline, rep performance, lead funnel, product wins
+    and branch sales.
+    Be concise and data-driven. Format currency as dollars (e.g., $1,234.56 USD).
+    Use tables when presenting multiple rows of results. Always state the time period covered.
+  orchestration: |
+    Route questions based on their topic:
+    - Pipeline, stage, forecast -> use sv_sls_pipeline
+    - Individual rep attainment -> use sv_sls_rep_performance
+    - Lead volume and conversion -> use sv_sls_lead_funnel
+    - Product mix, win rate -> use sv_sls_product_wins
+    - Branch or regional sales -> use sv_sls_branch_sales
+    - Product name lookups -> use sv_ref_product_catalog
+    - Branch name/geography lookups -> use sv_ref_branch_network
+    - Rep/manager name lookups -> use sv_ref_org_structure
+    If a question spans multiple topics, use the most relevant tool first.

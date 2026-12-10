@@ -86,6 +86,9 @@ Cada persona se asigna a un rol funcional de Snowflake (ver sección 4). Las per
 | Gerente comercial | ¿El pipeline va según la meta? ¿Qué leads convierten mejor? | Leads, oportunidades y contratos; PII enmascarado | `FR_SALES_MANAGER` |
 | Analista de marketing | ¿Qué campaña tiene el mejor ROI? | Eventos de campaña y estado de consentimiento; sin identificadores | `FR_MARKETING_ANALYST` |
 | Agente de atención al cliente (junior) | ¿Cuál es el estado de este ticket? | Solo vistas agregadas (política de agregación) | `FR_CUSTOMER_SERVICE_JUNIOR` |
+| Oficial de préstamos | ¿Cómo va la cartera de préstamos? ¿Quién está en mora? | Cartera de préstamos, repago, calidad de activos; PII enmascarado | `FR_LENDING_OFFICER` |
+| Analista de tarjetas | ¿Dónde crece el gasto con tarjeta? ¿Cuál es la tasa de disputas? | Gasto con tarjeta, disputas, comercios y cartera; PII enmascarado | `FR_CARDS_ANALYST` |
+| Analista de insights de clientes | ¿Qué clientes están en fuga? ¿Cómo difieren los segmentos? | Customer 360, fuga, segmentación, consentimiento; PII enmascarado | `FR_CUSTOMER_INSIGHTS_ANALYST` |
 | Científico de datos | ¿Qué clientes tienen probabilidad de fuga o impago? | Tablas de features con claves seudonimizadas | `FR_DATA_SCIENTIST` |
 | Ejecutivo (solo lectura) | Muéstrame los KPI para el directorio | Solo KPI de GOLD y dashboards | `FR_APP_CONSUMER` |
 
@@ -162,6 +165,9 @@ El generador garantiza estas invariantes y los scripts de validación las compru
 | `FR_SALES_MANAGER` | Ventas | GOLD; PII parcial |
 | `FR_MARKETING_ANALYST` | Marketing | GOLD; sin identificadores |
 | `FR_CUSTOMER_SERVICE_JUNIOR` | Agentes de atención | Solo agregados de GOLD (política de agregación) |
+| `FR_LENDING_OFFICER` | Oficiales de préstamos | GOLD; PII parcial |
+| `FR_CARDS_ANALYST` | Analistas de tarjetas | GOLD; PII parcial |
+| `FR_CUSTOMER_INSIGHTS_ANALYST` | Analistas de insights de clientes | GOLD; PII parcial |
 | `FR_DATA_SCIENTIST` | Ciencia de datos | Tablas de features de SILVER y GOLD, claves seudonimizadas |
 | `FR_APP_CONSUMER` | Ejecutivos, identidades de apps y agentes | GOLD solo lectura |
 
@@ -207,7 +213,7 @@ El PAN de la tarjeta, los documentos de identidad y los números de pasaporte es
 | App de Streamlit en Snowflake | Gerentes de sucursal y ejecutivos | Vistas semánticas y tablas de GOLD, con RLS aplicado | Vista ejecutiva con siete secciones: resumen ejecutivo (ingresos vs año anterior, saldos, KPIs de riesgo y servicio, hallazgos), crecimiento e ingresos, riesgo y cumplimiento, servicio y fuga, detalle de clientes, protección de datos (datos de clientes enmascarados, las políticas que lo hacen y una lectura bloqueada), evidencia de acceso. Selector de alcance para todas las sucursales visibles o una. Se ejecuta con restricted caller's rights sobre un container runtime, de modo que la política de filas filtra según quien mira la app y no según su propietario |
 | App Next.js en Snowpark Container Services (`executive_analyst/`) | Gerentes de sucursal y ejecutivos | Las mismas vistas semánticas y tablas, con RLS aplicado | Las mismas siete secciones con un panel Ask Cortex Analyst en cada página: preguntas en lenguaje natural respondidas con las vistas semánticas de esa página, mostrando el SQL. Corre en el mismo compute pool que la app de Streamlit, con los permisos del usuario en cada consulta y cada llamada a Analyst, de modo que filtros de filas y enmascaramiento aplican a las respuestas |
 | App SAR (Snowflake App Runtime) | Desarrolladores internos, socios | GOLD vía API REST | API de simulación de elegibilidad de préstamos y recomendación de productos |
-| Agente Cortex | Usuarios de negocio | Vista semántica sobre GOLD, Cortex Search sobre FAQs y reclamos | Preguntas y respuestas en lenguaje natural con consultas verificadas |
+| Agentes Cortex (8, uno por departamento) | Usuarios de negocio (rol por departamento) | Vistas semánticas de ese departamento más búsquedas REF_ | Preguntas y respuestas en lenguaje natural, un agente por área (`AGT_FINANCE`, `AGT_LENDING`, `AGT_CARDS`, `AGT_SALES`, `AGT_MARKETING`, `AGT_RISK_COMPLIANCE`, `AGT_CUSTOMER_SUPPORT`, `AGT_CUSTOMER_INSIGHTS`); specs escritos, aún no desplegados. Cortex Search sobre FAQs/reclamos sigue planificado |
 | Modelo ML (Snowpark ML) | Ciencia de datos, marketing | Tabla de features | Score de fuga y score de impago, registrados en el model registry |
 | UDF y procedimiento de scoring | Sistemas operativos | Modelo y tabla de features | Scoring por lotes de clientes activos |
 

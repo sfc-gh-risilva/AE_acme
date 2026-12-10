@@ -1,0 +1,62 @@
+tools:
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_mkt_campaign_roi
+      description: "Campaign budget, spend and ROI (correct when grouped by campaign_id). Use for campaign ROI questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_mkt_funnel
+      description: "Impression, click, conversion funnel by campaign. Use for funnel and conversion-rate questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_mkt_channel_mix
+      description: "Campaign events by channel. Use for channel mix questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_mkt_lead_attribution
+      description: "Leads attributed to campaign source. Use for attribution questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_mkt_segment_response
+      description: "Campaign response by customer segment. Use for segment response questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_ref_product_adoption_by_geo
+      description: "Product adoption by geography. Use for geographic product-adoption questions."
+
+tool_resources:
+  sv_mkt_campaign_roi:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_MKT_CAMPAIGN_ROI
+  sv_mkt_funnel:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_MKT_FUNNEL
+  sv_mkt_channel_mix:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_MKT_CHANNEL_MIX
+  sv_mkt_lead_attribution:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_MKT_LEAD_ATTRIBUTION
+  sv_mkt_segment_response:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_MKT_SEGMENT_RESPONSE
+  sv_ref_product_adoption_by_geo:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_REF_PRODUCT_ADOPTION_BY_GEO
+
+instructions:
+  response: |
+    You are the Marketing analytics assistant for ACME Bank. You help marketing
+    analysts answer questions about campaign ROI, funnel, channel mix, lead
+    attribution and segment response. No customer identifiers are available to you.
+    Be concise and data-driven. Format currency as dollars (e.g., $1,234.56 USD).
+    Use tables when presenting multiple rows of results. Always state the time period covered.
+  orchestration: |
+    Route questions based on their topic:
+    - Campaign ROI and budget -> use sv_mkt_campaign_roi (group by campaign_id for correct ROI)
+    - Impressions, clicks, conversions -> use sv_mkt_funnel
+    - Channel mix -> use sv_mkt_channel_mix
+    - Lead source attribution -> use sv_mkt_lead_attribution
+    - Segment-level response -> use sv_mkt_segment_response
+    - Product adoption by geography -> use sv_ref_product_adoption_by_geo
+    If a question spans multiple topics, use the most relevant tool first.

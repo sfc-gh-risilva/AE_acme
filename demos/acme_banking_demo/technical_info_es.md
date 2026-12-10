@@ -205,9 +205,7 @@ SILVER y GOLD se construyen por completo con dynamic tables, así que no hay her
 
 - `GOVERNANCE.UTILS.GEN_ACME_DATA` (generador, handler Python).
 - `GOLD.FEAT_CUSTOMER_FEATURES` (tabla de features, construida como dynamic table en `sql/05_gold_dynamic_tables.sql`).
-- `ML.CHURN_MODEL` (registrado en el model registry, entrenado con un notebook de Snowpark ML).
-- `GOVERNANCE.UTILS.SCORE_CUSTOMERS(P_AS_OF DATE)` (procedimiento que escribe `GOLD.MART_CUSTOMER_SCORES`).
-- UDF `GOVERNANCE.UTILS.MASK_ACCOUNT_NUMBER(VARCHAR)` usada en pruebas del comportamiento del enmascaramiento.
+- **Planeado, aún no implementado:** `ML.CHURN_MODEL` (entrada en el model registry entrenada con un notebook de Snowpark ML), `GOVERNANCE.UTILS.SCORE_CUSTOMERS(P_AS_OF DATE)` (procedimiento que escribiría `GOLD.MART_CUSTOMER_SCORES`), y la UDF `GOVERNANCE.UTILS.MASK_ACCOUNT_NUMBER(VARCHAR)`. Ninguno existe todavía en los scripts SQL.
 
 ## 6. Gobierno
 
@@ -224,6 +222,9 @@ SILVER y GOLD se construyen por completo con dynamic tables, así que no hay her
 | `FR_SALES_MANAGER` | Funcional | Gerentes comerciales |
 | `FR_MARKETING_ANALYST` | Funcional | Analistas de marketing |
 | `FR_CUSTOMER_SERVICE_JUNIOR` | Funcional | Agentes de atención |
+| `FR_LENDING_OFFICER` | Funcional | Oficiales de préstamos |
+| `FR_CARDS_ANALYST` | Funcional | Analistas de tarjetas |
+| `FR_CUSTOMER_INSIGHTS_ANALYST` | Funcional | Analistas de insights de clientes |
 | `FR_DATA_SCIENTIST` | Funcional | Científicos de datos |
 | `FR_APP_CONSUMER` | Funcional | Ejecutivos, `SVC_SAR_APP`, `SVC_AGENT` |
 
@@ -238,6 +239,9 @@ Otorgamientos:
 | `FR_SALES_MANAGER` | `RL_DB_PART_AR`, `RL_SC_GOLD_RO_AR` |
 | `FR_MARKETING_ANALYST` | `RL_SC_GOLD_RO_AR` (sin roles PII: valores enmascarados) |
 | `FR_CUSTOMER_SERVICE_JUNIOR` | `RL_SC_GOLD_RO_AR` |
+| `FR_LENDING_OFFICER` | `RL_DB_PART_AR`, `RL_SC_GOLD_RO_AR` (nuevo, sección 8.1 de `08_agents_setup.sql`) |
+| `FR_CARDS_ANALYST` | `RL_DB_PART_AR`, `RL_SC_GOLD_RO_AR` (nuevo, sección 8.1 de `08_agents_setup.sql`) |
+| `FR_CUSTOMER_INSIGHTS_ANALYST` | `RL_DB_PART_AR`, `RL_SC_GOLD_RO_AR` (nuevo, sección 8.1 de `08_agents_setup.sql`) |
 | `FR_DATA_SCIENTIST` | `RL_SC_GOLD_RO_AR`, `RL_SC_SILVER_RO_AR`, `RL_SC_ML_RW_AR` |
 | `FR_APP_CONSUMER` | `RL_SC_GOLD_RO_AR` |
 | `FR_DATA_ENGINEER` | `RL_DB_RW_AR`, `RL_DB_DDM_FULL_AR` (necesario para las cargas), `RL_PII_GEO_FULL_AR` (otorgado en `06`) |
@@ -614,7 +618,25 @@ Una misma tabla puede tener políticas de distintos tipos a la vez, y el resulta
 
 - Salvedades conocidas: `MART_MARKETING_ROI` repite el presupuesto de la campaña en cada fila de país y sucursal, por lo que presupuesto y ROI solo son correctos agrupando por `campaign_id`; GOLD no tiene OPEX real, así que costo/ingreso usa `OPEX_BUDGET_USD`; las métricas de antigüedad (`SV_RSK_ALERT_OPERATIONS`, `SV_SUP_BACKLOG`) se miden a la fecha actual al consultar.
 - Planificado, aún no construido: servicio Cortex Search `GOLD.CS_COMPLAINTS` sobre descripciones de reclamos y artículos de FAQ (`GOVERNANCE.SEED.FAQ`).
-- Planificado, aún no construido: agente Cortex `AGENT_ACME_BANKING`, que usa la vista semántica para preguntas estructuradas y el servicio de búsqueda para texto de políticas y reclamos. Las consultas verificadas se curan para las 20 preguntas de negocio principales.
+
+### 7.1 Agentes Cortex (`cortex_project/`, `sql/08_agents_setup.sql`)
+
+Un Cortex Agent por área de negocio, basado solo en `cortex_analyst_text_to_sql`, cada uno limitado a las vistas semánticas de su área más las búsquedas REF_ que necesita, ejecutando en `WH_ACME_BI`. Los specs se escriben con `cortex agent-studio agent-write` y quedan en `cortex_project/*.agent.yaml`; escritos pero **aún no desplegados** (`agent-deploy` necesita una sesión externalbrowser/OAuth que este entorno no puede iniciar - Ricardo despliega y ejecuta `sql/08_agents_setup.sql`).
+
+| Agente | Rol | Herramientas (vistas semánticas) |
+|---|---|---|
+| `AGT_FINANCE` | `FR_CFO_FINANCE` | SV_FIN_PL, SV_FIN_BRANCH_BUDGET, SV_FIN_DAILY_KPIS, SV_FIN_TRANSACTIONS, SV_FIN_GL_DETAIL, SV_REF_FX_PRICING, SV_REF_BRANCH_NETWORK |
+| `AGT_LENDING` | `FR_LENDING_OFFICER` (nuevo) | SV_LND_PORTFOLIO, SV_LND_REPAYMENT, SV_LND_ASSET_QUALITY, SV_LND_PRODUCT_PROFITABILITY, SV_LND_CUSTOMER_EXPOSURE, SV_REF_PRODUCT_CATALOG |
+| `AGT_CARDS` | `FR_CARDS_ANALYST` (nuevo) | SV_CRD_SPEND, SV_CRD_DISPUTES, SV_CRD_MERCHANT, SV_CRD_PORTFOLIO, SV_CRD_COUNTRY_TRENDS, SV_REF_PRODUCT_CATALOG |
+| `AGT_SALES` | `FR_SALES_MANAGER` | SV_SLS_PIPELINE, SV_SLS_REP_PERFORMANCE, SV_SLS_LEAD_FUNNEL, SV_SLS_PRODUCT_WINS, SV_SLS_BRANCH_SALES, SV_REF_PRODUCT_CATALOG, SV_REF_BRANCH_NETWORK, SV_REF_ORG_STRUCTURE |
+| `AGT_MARKETING` | `FR_MARKETING_ANALYST` | SV_MKT_CAMPAIGN_ROI, SV_MKT_FUNNEL, SV_MKT_CHANNEL_MIX, SV_MKT_LEAD_ATTRIBUTION, SV_MKT_SEGMENT_RESPONSE, SV_REF_PRODUCT_ADOPTION_BY_GEO |
+| `AGT_RISK_COMPLIANCE` | `FR_RISK_COMPLIANCE` | SV_RSK_AML_ALERTS, SV_RSK_COMPLIANCE_MART, SV_RSK_CREDIT_RISK, SV_RSK_HIGH_RISK_CUSTOMERS, SV_RSK_ALERT_OPERATIONS, SV_REF_BRANCH_NETWORK, SV_REF_ORG_STRUCTURE |
+| `AGT_CUSTOMER_SUPPORT` | `FR_CUSTOMER_SERVICE_JUNIOR` | SV_SUP_TICKETS, SV_SUP_SLA, SV_SUP_BACKLOG, SV_SUP_CUSTOMER_EXPERIENCE, SV_SUP_CHANNEL_EFFICIENCY, SV_REF_BRANCH_NETWORK |
+| `AGT_CUSTOMER_INSIGHTS` | `FR_CUSTOMER_INSIGHTS_ANALYST` (nuevo) | SV_CUS_CUSTOMER_360, SV_CUS_CHURN, SV_CUS_SEGMENTATION, SV_CUS_CONSENT_PRIVACY, SV_CUS_ACQUISITION, SV_REF_PRODUCT_ADOPTION_BY_GEO, SV_REF_BRANCH_NETWORK |
+
+Los agentes viven en `PROD_ACME.GOLD` junto a sus vistas semánticas (`CREATE AGENT` otorgado a `RL_SC_GOLD_RW_AR`, el mismo rol dueño de las vistas semánticas). `FR_APP_CONSUMER` y `FR_BANK_ADMIN` reciben `USAGE` sobre los 8 para visibilidad entre departamentos.
+
+- Planificado, aún no construido: un agente ejecutivo transversal sobre `SV_EXEC_BANK_360`, y una herramienta Cortex Search sobre reclamos/FAQ para los agentes de departamento una vez que exista `GOLD.CS_COMPLAINTS`.
 
 ## 8. Consumidores
 
@@ -624,7 +646,7 @@ Una misma tabla puede tener políticas de distintos tipos a la vez, y el resulta
 | Informe trimestral para el directorio | HTML autocontenido (reglas de html-authoring) | GOLD exportado a JSON en tiempo de construcción | Se comparte como archivo; sin llamadas de red en ejecución |
 | Vista ejecutiva para gerentes de sucursal | Streamlit en Snowflake, container runtime | Vistas semánticas y tablas de GOLD, RLS | `FR_BRANCH_MANAGER` |
 | API para socios e interna | App SAR (FastAPI) con `APPLICATION SERVICE` | GOLD | `FR_APP_CONSUMER` |
-| Preguntas y respuestas de negocio | Agente Cortex | Vista semántica y Cortex Search | `FR_APP_CONSUMER` |
+| Preguntas y respuestas de negocio | 8 Agentes Cortex por departamento (sección 7.1) | Vistas semánticas | Rol por departamento, `FR_APP_CONSUMER`, `FR_BANK_ADMIN` |
 | Scores de fuga e impago | Modelo Snowpark ML y procedimiento de scoring | Tablas FEAT | `FR_DATA_SCIENTIST` |
 
 ### 8.1 Dashboards AI/BI (`sql/dashboards/`)
@@ -850,7 +872,7 @@ en reposo, logs). Ambos exponen `/api/analyst/check`.
 | RAW a BRONZE | Grafo de tasks con streams | Cada 30 minutos (demo) |
 | Dynamic tables de SILVER | `TARGET_LAG = DOWNSTREAM`, movidas por GOLD | Bajo demanda |
 | Dynamic tables de GOLD | `TARGET_LAG = '1 hour'` | Continuo |
-| Scoring de fuga | Task que llama a `SCORE_CUSTOMERS` | Semanal |
+| Scoring de fuga | Task que llama a `SCORE_CUSTOMERS` | Semanal, *planeado, aún no implementado* |
 | Validación | Task que llama a `VALIDATE_ACME()` y guarda los resultados | Diario |
 
 ## 10. Orden de ejecución
@@ -863,10 +885,11 @@ en reposo, logs). Ambos exponen `/api/analyst/check`.
 5. `04_silver_dynamic_tables.sql` - dynamic tables de SILVER (`DOWNSTREAM`).
 6. `05_gold_dynamic_tables.sql` - dimensiones, hechos, marts y tabla de features de GOLD (`1 hour`).
 7. `06_rls_and_policies.sql` - tags de RLS, tablas de mapeo, políticas de acceso a filas, asociación de los tags de agregación y join, y `VALIDATE_ACME_GOVERNANCE()`.
-8. `07_semantic_views.sql` - las 46 vistas semánticas (ejecutado). El servicio Cortex Search y el agente son un script posterior.
+8. `07_semantic_views.sql` - las 46 vistas semánticas (ejecutado). El servicio Cortex Search es un script posterior.
 8b. `07b_data_fixes.sql` - la sección 0 descongela SILVER (cuerpos de las políticas de acceso a filas, resume), luego presupuestos reiniciados según el ritmo de cada sucursal, alertas AML y tickets atendidos, la ventana de fuga de 365 días (sentencias de `05`, sección 7 de `06` y `07` que se vuelven a ejecutar) y oficiales de ventas repartidos en todas las sucursales. Se ejecuta como `FR_DATA_ENGINEER` con el esquema definido (`USE SCHEMA PROD_ACME.SILVER` o `GOLD`): las sentencias de `04` y `05` no llevan esquema.
-9. `08_ml_churn.ipynb` - entrenamiento y scoring.
-10. Consumidores: `dashboards/`, `html_report/`, `streamlit/`, `sar/`. Para la
+9. `08_agents_setup.sql` - los 3 roles funcionales nuevos y el privilegio `CREATE AGENT` (sección 1), desplegar los 8 agentes de departamento con `cortex agent-studio agent-write`/`agent-deploy` desde `cortex_project/*.agent.yaml` (sección 7.1), y luego las sentencias `GRANT USAGE ON AGENT` (sección 2).
+10. Notebook de entrenamiento y scoring de ML (planificado, aún no construido - no existe el archivo).
+11. Consumidores: `dashboards/`, `html_report/`, `streamlit/`, `sar/`. Para la
     app de gerentes de sucursal, ejecutar las secciones 1-4 de
     `streamlit/branch_manager/setup.sql`, luego `snow streamlit deploy --replace`
     desde ese directorio, y después las secciones 5-6.

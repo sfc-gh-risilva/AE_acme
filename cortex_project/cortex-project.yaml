@@ -1,0 +1,42 @@
+version: 1
+artifacts:
+  - path: AGT_FINANCE.agent.yaml
+    type: cortex_agent
+    targets:
+      default:
+        object: PROD_ACME.GOLD.AGT_FINANCE
+  - path: AGT_LENDING.agent.yaml
+    type: cortex_agent
+    targets:
+      default:
+        object: PROD_ACME.GOLD.AGT_LENDING
+  - path: AGT_CARDS.agent.yaml
+    type: cortex_agent
+    targets:
+      default:
+        object: PROD_ACME.GOLD.AGT_CARDS
+  - path: AGT_SALES.agent.yaml
+    type: cortex_agent
+    targets:
+      default:
+        object: PROD_ACME.GOLD.AGT_SALES
+  - path: AGT_MARKETING.agent.yaml
+    type: cortex_agent
+    targets:
+      default:
+        object: PROD_ACME.GOLD.AGT_MARKETING
+  - path: AGT_RISK_COMPLIANCE.agent.yaml
+    type: cortex_agent
+    targets:
+      default:
+        object: PROD_ACME.GOLD.AGT_RISK_COMPLIANCE
+  - path: AGT_CUSTOMER_SUPPORT.agent.yaml
+    type: cortex_agent
+    targets:
+      default:
+        object: PROD_ACME.GOLD.AGT_CUSTOMER_SUPPORT
+  - path: AGT_CUSTOMER_INSIGHTS.agent.yaml
+    type: cortex_agent
+    targets:
+      default:
+        object: PROD_ACME.GOLD.AGT_CUSTOMER_INSIGHTS

@@ -86,6 +86,9 @@ Each persona maps to a functional role in Snowflake (see section 4). Personas de
 | Sales manager | Is the pipeline on target? Which leads convert best? | Leads, opportunities and contracts; masked PII | `FR_SALES_MANAGER` |
 | Marketing analyst | Which campaign has the best ROI? | Campaign events and consent status; no identifiers | `FR_MARKETING_ANALYST` |
 | Customer service agent (junior) | What is the status of this ticket? | Aggregated views only (aggregation policy) | `FR_CUSTOMER_SERVICE_JUNIOR` |
+| Lending officer | How is the loan book performing? Who is in arrears? | Loan portfolio, repayment, asset quality; masked PII | `FR_LENDING_OFFICER` |
+| Cards analyst | Where is card spend growing? What's the dispute rate? | Card spend, disputes, merchant and portfolio data; masked PII | `FR_CARDS_ANALYST` |
+| Customer insights analyst | Which customers are churning? How do segments differ? | Customer 360, churn, segmentation, consent; masked PII | `FR_CUSTOMER_INSIGHTS_ANALYST` |
 | Data scientist | Which customers are likely to churn or default? | Feature tables with pseudonymized keys | `FR_DATA_SCIENTIST` |
 | Executive (read-only) | Show me the KPIs for the board | GOLD KPIs and dashboards only | `FR_APP_CONSUMER` |
 
@@ -162,6 +165,9 @@ The generator guarantees these invariants, and the validation scripts check them
 | `FR_SALES_MANAGER` | Sales | GOLD; PII partial |
 | `FR_MARKETING_ANALYST` | Marketing | GOLD; no identifiers |
 | `FR_CUSTOMER_SERVICE_JUNIOR` | Service agents | GOLD aggregates only (aggregation policy) |
+| `FR_LENDING_OFFICER` | Lending officers | GOLD; PII partial |
+| `FR_CARDS_ANALYST` | Cards analysts | GOLD; PII partial |
+| `FR_CUSTOMER_INSIGHTS_ANALYST` | Customer insights analysts | GOLD; PII partial |
 | `FR_DATA_SCIENTIST` | Data science | SILVER and GOLD feature tables, pseudonymized keys |
 | `FR_APP_CONSUMER` | Executives, app and agent identities | GOLD read only |
 
@@ -207,7 +213,7 @@ Card PAN, national IDs and passport numbers are additionally protected by a tag-
 | Streamlit in Snowflake app | Branch managers and executives | GOLD semantic views and tables, RLS applied | Executive view with seven sections: executive summary (revenue vs prior year, balances, risk and service KPIs, highlights), growth and revenue, risk and compliance, service and churn, customer detail, data protection (masked customer data, the policies behind it, a blocked read), access evidence. Scope selector for all visible branches or one. Runs with restricted caller's rights on a container runtime, so the row access policy filters by the viewer rather than by the app owner |
 | Next.js app on Snowpark Container Services (`executive_analyst/`) | Branch managers and executives | Same semantic views and tables, RLS applied | The same seven sections with an Ask Cortex Analyst panel on every page: plain-language questions answered from that page's semantic views, with the SQL shown. Runs in the same compute pool as the Streamlit app, with the viewer's rights on every query and every Analyst call, so row filters and masking apply to the answers |
 | SAR app (Snowflake App Runtime) | Internal developers, partners | GOLD via REST API | API for loan eligibility simulation and product recommendations |
-| Cortex Agent | Business users | Semantic view over GOLD, Cortex Search on FAQs and complaints | Natural-language Q&A with verified queries |
+| Cortex Agents (8, one per department) | Business users (per department role) | Semantic views of that department plus REF_ lookups | Natural-language Q&A, one agent per area (`AGT_FINANCE`, `AGT_LENDING`, `AGT_CARDS`, `AGT_SALES`, `AGT_MARKETING`, `AGT_RISK_COMPLIANCE`, `AGT_CUSTOMER_SUPPORT`, `AGT_CUSTOMER_INSIGHTS`); specs written, not yet deployed. Cortex Search on FAQs/complaints is still planned |
 | ML model (Snowpark ML) | Data science, marketing | Feature table | Churn score and loan default score, registered in the model registry |
 | Scoring UDF and procedure | Operational systems | Model and feature table | Batch scoring of active customers |
 

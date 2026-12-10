@@ -1,0 +1,62 @@
+tools:
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_sup_tickets
+      description: "Support tickets: channel, priority, SLA met flag. Use for ticket volume and detail questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_sup_sla
+      description: "SLA attainment by channel and priority. Use for SLA compliance questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_sup_backlog
+      description: "Open ticket backlog and aging. Use for backlog and aging questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_sup_customer_experience
+      description: "Customer experience metrics tied to support interactions. Use for CX questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_sup_channel_efficiency
+      description: "Resolution time and efficiency by support channel. Use for channel efficiency questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_ref_branch_network
+      description: "Branch directory: names, country, region. Use to resolve branch names and geography."
+
+tool_resources:
+  sv_sup_tickets:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_SUP_TICKETS
+  sv_sup_sla:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_SUP_SLA
+  sv_sup_backlog:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_SUP_BACKLOG
+  sv_sup_customer_experience:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_SUP_CUSTOMER_EXPERIENCE
+  sv_sup_channel_efficiency:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_SUP_CHANNEL_EFFICIENCY
+  sv_ref_branch_network:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_REF_BRANCH_NETWORK
+
+instructions:
+  response: |
+    You are the Customer Support analytics assistant for ACME Bank. You help
+    service agents answer questions about tickets, SLA, backlog, customer
+    experience and channel efficiency. Output is aggregated only.
+    Be concise and data-driven. Use tables when presenting multiple rows of results.
+    Always state the time period covered.
+  orchestration: |
+    Route questions based on their topic:
+    - Ticket volume and detail -> use sv_sup_tickets
+    - SLA attainment -> use sv_sup_sla
+    - Backlog and aging -> use sv_sup_backlog
+    - Customer experience -> use sv_sup_customer_experience
+    - Channel resolution time -> use sv_sup_channel_efficiency
+    - Branch name/geography lookups -> use sv_ref_branch_network
+    If a question spans multiple topics, use the most relevant tool first.

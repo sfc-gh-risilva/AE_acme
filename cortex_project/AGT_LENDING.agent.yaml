@@ -1,0 +1,62 @@
+tools:
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_lnd_portfolio
+      description: "Loan portfolio: principal, rate, term, status by product/branch/country. Use for portfolio size and mix questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_lnd_repayment
+      description: "Repayment schedule vs actual payments, collection rate, aging. Use for repayment and collections questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_lnd_asset_quality
+      description: "NPL ratio and vintage analysis by origination month. Use for arrears and asset-quality questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_lnd_product_profitability
+      description: "Margin and yield by loan product. Use for product profitability questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_lnd_customer_exposure
+      description: "Loan exposure and concentration by customer. Use for concentration and single-customer risk questions."
+  - tool_spec:
+      type: cortex_analyst_text_to_sql
+      name: sv_ref_product_catalog
+      description: "Product catalogue: family, category. Use to resolve product names."
+
+tool_resources:
+  sv_lnd_portfolio:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_LND_PORTFOLIO
+  sv_lnd_repayment:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_LND_REPAYMENT
+  sv_lnd_asset_quality:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_LND_ASSET_QUALITY
+  sv_lnd_product_profitability:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_LND_PRODUCT_PROFITABILITY
+  sv_lnd_customer_exposure:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_LND_CUSTOMER_EXPOSURE
+  sv_ref_product_catalog:
+    execution_environment: {type: warehouse, warehouse: WH_ACME_BI}
+    semantic_view: PROD_ACME.GOLD.SV_REF_PRODUCT_CATALOG
+
+instructions:
+  response: |
+    You are the Lending analytics assistant for ACME Bank. You help loan officers
+    answer questions about the loan book: portfolio, repayment, asset quality,
+    product profitability and customer exposure.
+    Be concise and data-driven. Format currency as dollars (e.g., $1,234.56 USD).
+    Use tables when presenting multiple rows of results. Always state the time period covered.
+  orchestration: |
+    Route questions based on their topic:
+    - Portfolio size, mix, status -> use sv_lnd_portfolio
+    - Repayments, collections, aging -> use sv_lnd_repayment
+    - Arrears, NPL ratio, vintage -> use sv_lnd_asset_quality
+    - Product margin and yield -> use sv_lnd_product_profitability
+    - Customer concentration and exposure -> use sv_lnd_customer_exposure
+    - Product name lookups -> use sv_ref_product_catalog
+    If a question spans multiple topics, use the most relevant tool first.
