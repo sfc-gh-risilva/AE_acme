@@ -59,6 +59,9 @@ GRANT INHERITED CALLER SELECT ON ALL DYNAMIC TABLES IN SCHEMA PROD_ACME.GOLD   T
 GRANT INHERITED CALLER SELECT ON ALL DYNAMIC TABLES IN SCHEMA PROD_ACME.SILVER TO ROLE SYSADMIN;
 -- Pages and Cortex Analyst both read the SV_* semantic views.
 GRANT INHERITED CALLER SELECT ON ALL SEMANTIC VIEWS IN SCHEMA PROD_ACME.GOLD   TO ROLE SYSADMIN;
+-- The floating multi-agent chat (components/agent-chat.tsx) runs the 8 department
+-- agents from sql/08_agents_setup.sql (AGT_FINANCE, AGT_LENDING, ...).
+GRANT INHERITED CALLER USAGE ON ALL AGENTS IN SCHEMA PROD_ACME.GOLD           TO ROLE SYSADMIN;
 
 -- Cortex Analyst needs the SNOWFLAKE.CORTEX_USER database role. With restricted
 -- caller's rights the viewer's own role is not enough, even though PUBLIC holds

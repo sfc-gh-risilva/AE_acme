@@ -639,6 +639,8 @@ One `cortex_analyst_text_to_sql`-only Cortex Agent per business area, each scope
 
 Agents live in `PROD_ACME.GOLD` next to their semantic views (`CREATE AGENT` granted to `RL_SC_GOLD_RW_AR`, the same role that owns the semantic views). `FR_APP_CONSUMER` and `FR_BANK_ADMIN` get `USAGE` on all 8 for cross-department visibility.
 
+`executive_analyst/` exposes them through a floating chat (`components/agent-chat.tsx`, every page, independent of the page's own Ask Cortex Analyst panel): the viewer picks one of the 8 agents and `lib/agent.ts` calls `POST /api/v2/databases/PROD_ACME/schemas/GOLD/agents/<NAME>:run` (`stream: false`) through the caller's-rights client, same pattern as the Analyst integration. Needs `GRANT INHERITED CALLER USAGE ON ALL AGENTS IN SCHEMA PROD_ACME.GOLD` in `setup.sql`, in addition to the per-agent role grants above. Not yet verified live.
+
 - Planned, not built yet: a cross-area executive agent over `SV_EXEC_BANK_360`, and a Cortex Search tool over complaints/FAQ for the department agents once `GOLD.CS_COMPLAINTS` exists.
 
 ## 8. Consumers

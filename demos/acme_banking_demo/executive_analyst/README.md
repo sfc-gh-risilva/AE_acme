@@ -1,6 +1,6 @@
 # ACME Executive Ledger
 
-A Next.js and React app for ACME Bank. Eight pages (branch network with a map, executive summary, growth and revenue, risk and compliance, service and churn, customer detail, data protection, access evidence), and on every page an **Ask Cortex Analyst** panel that answers questions about that page's numbers in plain language.
+A Next.js and React app for ACME Bank. Eight pages (branch network with a map, executive summary, growth and revenue, risk and compliance, service and churn, customer detail, data protection, access evidence), and on every page an **Ask Cortex Analyst** panel that answers questions about that page's numbers in plain language. A floating chat, independent of the page, lets the viewer pick one of 8 department Cortex Agents and ask it directly.
 
 The same code deploys two ways so they can be compared: as a Snowpark Container Services service in the same compute pool as the Streamlit app `ACME_BRANCH_MANAGER` (`SYSTEM_COMPUTE_POOL_CPU`), and as a Snowflake App Runtime application service. Every query, and every Cortex Analyst call, runs with the viewer's own rights, so the branch row filter, the masking policies and the projection policy apply to what the page shows and to what Analyst answers.
 
@@ -51,6 +51,14 @@ The page to view mapping lives in `lib/sections.ts`. The browser only sends the 
 
 The branch hint is a convenience. The row access policy is what limits the data.
 
+## Floating agent chat
+
+A round button, fixed bottom-right on every page (`components/agent-chat.tsx`, mounted once in `app/[section]/layout.tsx`), opens a small panel independent of the page's own Ask panel:
+
+1. The viewer picks one of the 8 department Cortex Agents (`AGT_FINANCE`, `AGT_LENDING`, `AGT_CARDS`, `AGT_SALES`, `AGT_MARKETING`, `AGT_RISK_COMPLIANCE`, `AGT_CUSTOMER_SUPPORT`, `AGT_CUSTOMER_INSIGHTS` - `sql/08_agents_setup.sql`); switching agents starts a fresh conversation.
+2. The widget posts the conversation to `/api/agent` with the chosen agent id. `lib/agent.ts` validates it and calls `POST /api/v2/databases/PROD_ACME/schemas/GOLD/agents/<NAME>:run` with `stream: false`, through `asCaller().fetch`, so the viewer's own rights and the agent's own role grant apply.
+3. Unlike Cortex Analyst, the agent executes its own SQL and returns the rows inline (`result_set` in SQL-API shape) - the app never re-runs SQL itself for this widget. Only `text` and `table` content blocks are rendered in v1; `tool_use`, `chart` and `map` blocks are dropped.
+
 ## Performance
 
 * **The frame never waits for data.** The sidebar, header and Ask button are in the first response; each page's queries run behind a skeleton and fill in when they finish (`app/[section]/layout.tsx`, `loading.tsx`, `components/bodies.tsx`). The sidebar stays mounted when you change section.
@@ -64,8 +72,9 @@ The branch hint is a convenience. The row access policy is what limits the data.
 * `app/[section]/page.tsx`: one dynamic page for the seven sections; scope, months, churn driver and customer live in the query string.
 * `lib/loaders.ts`: the queries of each page. `lib/sv.ts`: semantic view query helper.
 * `lib/analyst.ts`, `app/api/analyst/route.ts`: the Ask panel backend. `app/api/analyst/check/route.ts`: the connectivity check.
+* `lib/agent.ts`, `lib/agents.ts`, `app/api/agent/route.ts`: the floating multi-agent chat backend.
 * `app/api/projection/route.ts`: the projection policy demonstration.
-* `components/ask-analyst.tsx`: the panel. `components/pages/*`: the pages.
+* `components/ask-analyst.tsx`: the panel. `components/agent-chat.tsx`: the floating chat. `components/pages/*`: the pages.
 * `Dockerfile`, `setup.sql`: image, container service, grants and verification.
 * `app.yml`, `setup_sar.sql`: the App Runtime manifest, grants and verification.
 
@@ -98,6 +107,7 @@ Local development (`npm run dev`) needs a SnowCLI default profile for the demo a
 ## Limits worth knowing
 
 * The app owner needs `GRANT CALLER DATABASE ROLE SNOWFLAKE.CORTEX_USER TO ROLE SYSADMIN` (section 1 of both setup files). Without it Cortex Analyst answers HTTP 403 even for viewers who hold CORTEX_USER through PUBLIC, because the restricted caller session can only use database roles the owner is allowed to run with. Confirmed on 2026-12-07.
+* The floating agent chat additionally needs `GRANT INHERITED CALLER USAGE ON ALL AGENTS IN SCHEMA PROD_ACME.GOLD TO ROLE SYSADMIN` (setup.sql section 1) and the viewer's role must hold `USAGE` on the chosen agent (`sql/08_agents_setup.sql` section 2). Not yet verified live: the 8 agents were deployed and granted by Ricardo, but no question has been sent through this widget yet.
 * The viewer's default role must be able to `SELECT` the semantic views. A user whose default role is `ACCOUNTADMIN` gets a 403 for that reason; test with `ANA_BOGOTA` (default role `FR_BRANCH_MANAGER`).
 * Cortex Analyst answers from the semantic views only; it cannot list customers or read the row-level tables.
 * The caller session uses the viewer's default role and no secondary roles. A user whose default role is not a business role sees what that role sees.

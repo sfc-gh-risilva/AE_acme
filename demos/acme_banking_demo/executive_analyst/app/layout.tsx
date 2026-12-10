@@ -1,3 +1,4 @@
+import { AgentChat } from '@/components/agent-chat';
 import { QueryProvider } from '@/components/query-provider';
 import { ThemeProvider } from '@/components/theme-provider';
 import { APP_TITLE, DEFAULT_THEME, LOGO_SRC } from '@/lib/constants';
@@ -30,6 +31,7 @@ export default function RootLayout({
       <body className="min-h-screen antialiased">
         <ThemeProvider>
           <QueryProvider>{children}</QueryProvider>
+          <AgentChat />
         </ThemeProvider>
       </body>
     </html>
